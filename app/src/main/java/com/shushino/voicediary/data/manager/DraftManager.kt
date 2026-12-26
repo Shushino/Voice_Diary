@@ -28,7 +28,8 @@ data class EntryDraft(
 
 @Singleton
 class DraftManager @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val files: PrivateFiles
 ) {
     private val gson = Gson()
 
@@ -36,16 +37,29 @@ class DraftManager @Inject constructor(
         val DRAFT = stringPreferencesKey("entry_draft")
     }
 
+    private fun encode(json: String) = "sealed:" + java.util.Base64.getEncoder()
+        .encodeToString(files.sealDraft(json.toByteArray()))
+
+    suspend fun migrate() {
+        context.draftDataStore.edit { prefs ->
+            val old = prefs[Keys.DRAFT] ?: return@edit
+            if (!old.startsWith("sealed:")) prefs[Keys.DRAFT] = encode(old)
+        }
+    }
+
     val draftFlow: Flow<EntryDraft?> = context.draftDataStore.data.map { preferences ->
         preferences[Keys.DRAFT]?.let { json ->
             // A corrupt/unreadable draft should surface as "no draft", not crash the flow.
-            runCatching { gson.fromJson(json, EntryDraft::class.java) }.getOrNull()
+            val text = if (json.startsWith("sealed:")) {
+                files.openDraft(java.util.Base64.getDecoder().decode(json.removePrefix("sealed:"))).decodeToString()
+            } else json
+            runCatching { gson.fromJson(text, EntryDraft::class.java) }.getOrNull()
         }
     }
 
     suspend fun saveDraft(draft: EntryDraft) {
         context.draftDataStore.edit { preferences ->
-            preferences[Keys.DRAFT] = gson.toJson(draft)
+            preferences[Keys.DRAFT] = encode(gson.toJson(draft))
         }
     }
 

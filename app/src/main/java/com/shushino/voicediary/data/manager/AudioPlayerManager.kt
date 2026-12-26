@@ -64,8 +64,8 @@ class AudioPlayerManager @Inject constructor(
                             _isPlaying.value = false
                             _currentPositionMs.value = 0
                             stopProgressUpdate()
-                            // Rewind so tapping Play again replays from the start
-                            mediaController.seekTo(0)
+                            // Seeking here restarts playback while playWhenReady is true.
+                            mediaController.pause()
                         }
                     }
 
@@ -101,15 +101,11 @@ class AudioPlayerManager @Inject constructor(
     fun play(filePath: String) {
         runOnController { controller ->
             if (_currentFilePath.value == filePath) {
-                // stop() puts the player in STATE_IDLE; it needs prepare() before it can play again
-                if (controller.playbackState == Player.STATE_IDLE) {
-                    controller.prepare()
-                }
-                controller.play()
+                playOrReplay(controller)
             } else {
                 val mediaItem = MediaItem.Builder()
                     .setMediaId(filePath)
-                    .setUri(filePath)
+                    .setUri(mediaUri(context, filePath))
                     .build()
                 controller.setMediaItem(mediaItem)
                 controller.prepare()
@@ -124,7 +120,15 @@ class AudioPlayerManager @Inject constructor(
     }
 
     fun resume() {
-        runOnController { it.play() }
+        runOnController(::playOrReplay)
+    }
+
+    private fun playOrReplay(player: Player) {
+        when (player.playbackState) {
+            Player.STATE_ENDED -> player.seekTo(0)
+            Player.STATE_IDLE -> player.prepare()
+        }
+        player.play()
     }
 
     fun seekTo(positionMs: Long) {

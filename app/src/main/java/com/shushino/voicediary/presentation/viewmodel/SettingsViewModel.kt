@@ -124,14 +124,14 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun exportAllEntries(includeAudio: Boolean = true, includeImages: Boolean = true) {
+    fun exportAllEntries(destination: Uri, password: String, includeAudio: Boolean, includeImages: Boolean) {
         if (_isBackupBusy.value) return
         _isBackupBusy.value = true
         viewModelScope.launch {
             try {
-                backupManager.exportAllEntries(includeAudio, includeImages)
+                backupManager.exportAllEntries(destination, password, includeAudio, includeImages)
                     .onSuccess { count ->
-                        _exportStatus.emit("Exported $count entries to Downloads ✓")
+                        _exportStatus.emit("Exported $count entries to encrypted backup ✓")
                     }
                     .onFailure { e ->
                         if (e is NoEntriesToExportException) {
@@ -146,17 +146,17 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun importBackup(uri: Uri) {
+    fun importBackup(uri: Uri, password: String) {
         if (_isBackupBusy.value) return
         _isBackupBusy.value = true
         viewModelScope.launch {
             try {
-                backupManager.importBackup(uri)
+                backupManager.importBackup(uri, password)
                     .onSuccess {
                         _exportStatus.emit("Import successful ✓")
                     }
                     .onFailure { e ->
-                        _exportStatus.emit("Import failed: ${e.localizedMessage}")
+                        _exportStatus.emit("Import failed. Check the password and backup file.")
                     }
             } finally {
                 _isBackupBusy.value = false

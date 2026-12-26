@@ -7,30 +7,30 @@ plugins {
 
 android {
     namespace = "com.shushino.voicediary"
-    compileSdk = 35
+    compileSdk { version = release(36) { minorApiLevel = 1 } }
 
     defaultConfig {
         applicationId = "com.shushino.voicediary"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.1.3"
+        versionCode = 7
+        versionName = "1.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-    signingConfigs {
-        create("release") {
-            // Matches prior GitHub Release APKs (v1.1.1 was Android Debug–signed).
-            storeFile = file(System.getProperty("user.home") + "/.android/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+    val releaseStore = providers.environmentVariable("VOICEDIARY_KEYSTORE").orNull
+    if (releaseStore != null) {
+        signingConfigs.create("release") {
+            storeFile = rootProject.file(releaseStore)
+            require(storeFile!!.name != "debug.keystore") { "Use a dedicated release keystore" }
+            storePassword = providers.environmentVariable("VOICEDIARY_STORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("VOICEDIARY_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("VOICEDIARY_KEY_PASSWORD").get()
         }
     }
 
-
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -51,16 +51,6 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
-    }
-}
-
-androidComponents {
-    onVariants { variant ->
-        if (variant.buildType == "release") {
-            variant.outputs.forEach { output ->
-                output.outputFileName.set("VoiceDiary-1.1.3.apk")
-            }
-        }
     }
 }
 
@@ -99,6 +89,7 @@ dependencies {
 
     // SQLCipher
     implementation(libs.sqlcipher)
+    implementation(libs.tink.android)
     implementation(libs.androidx.sqlite)
 
     // ExoPlayer
@@ -137,6 +128,7 @@ dependencies {
     // Testing
     testImplementation(libs.junit)
     testImplementation(libs.mockk)
+    testImplementation(libs.coroutines.test)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

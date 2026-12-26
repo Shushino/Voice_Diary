@@ -29,6 +29,7 @@ class BackupManagerTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    private val files = PrivateFiles { ByteArray(32) { 42 } }
     private lateinit var context: Context
     private lateinit var diaryRepository: DiaryRepository
     private lateinit var backupManager: BackupManager
@@ -40,7 +41,9 @@ class BackupManagerTest {
         context = mockk(relaxed = true)
         every { context.filesDir } returns filesRoot
         diaryRepository = mockk(relaxed = true)
-        backupManager = BackupManager(context, diaryRepository)
+        val transaction = mockk<RestoreTransaction>()
+        coEvery { transaction.run(any()) } coAnswers { firstArg<suspend () -> Unit>().invoke() }
+        backupManager = BackupManager(context, diaryRepository, files, transaction)
     }
 
     @Test
@@ -123,8 +126,8 @@ class BackupManagerTest {
 
         val importedAudio = File(importRoot, "voicenotes").listFiles()?.firstOrNull()
         val importedPhoto = File(importRoot, "photos").listFiles()?.firstOrNull()
-        assertTrue(importedAudio != null && importedAudio.readText() == "AUDIO-BYTES")
-        assertTrue(importedPhoto != null && importedPhoto.readText() == "PHOTO-BYTES")
+        assertTrue(importedAudio != null && files.read(importedAudio).bufferedReader().use { it.readText() } == "AUDIO-BYTES")
+        assertTrue(importedPhoto != null && files.read(importedPhoto).bufferedReader().use { it.readText() } == "PHOTO-BYTES")
     }
 
     @Test
@@ -221,6 +224,59 @@ class BackupManagerTest {
 
         // createdAt must fall back to something sensible (import time), not 0
         assert(importedNote.captured.createdAt > 0L)
+    }
+
+    private fun backupWithPhoto(includeFile: Boolean): ByteArray {
+        val stream = ByteArrayOutputStream()
+        java.util.zip.ZipOutputStream(stream).use { zip ->
+            zip.putNextEntry(java.util.zip.ZipEntry("manifest.json"))
+            zip.write("""[{"id":1,"title":"Trip","body":"B","mood":"CALM","tags":[],
+                "createdAt":1,"updatedAt":2,"voiceNotes":[],"photos":[{"originalFilename":"a.jpg"}]}]""".toByteArray())
+            if (includeFile) {
+                zip.putNextEntry(java.util.zip.ZipEntry("photos/1_a.jpg"))
+                zip.write("picture".toByteArray())
+            }
+        }
+        return stream.toByteArray()
+    }
+
+    @Test fun encryptedArchiveChecksFinalSegmentBeforeRestore() = runBlocking {
+        val output = ByteArrayOutputStream()
+        val password = "portable test phrase"
+        BackupEnvelope.encrypt(output, password).use { it.write(backupWithPhoto(true)) }
+        val bytes = output.toByteArray()
+        fun open(input: ByteArray) = BackupEnvelope.decrypt(input.inputStream(), password)
+        assertTrue(runCatching { backupManager.importFromStream(open(bytes.copyOf(bytes.size - 1))) }.isFailure)
+        coVerify(exactly = 0) { diaryRepository.createEntry(any()) }
+        backupManager.importFromStream(open(bytes))
+        coVerify(exactly = 1) { diaryRepository.addPhoto(any()) }
+    }
+
+    @Test fun missingAttachmentDoesNotCreateRows() = runBlocking {
+        assertTrue(runCatching { backupManager.importFromStream(backupWithPhoto(false).inputStream()) }.isFailure)
+        coVerify(exactly = 0) { diaryRepository.createEntry(any()) }
+    }
+
+    @Test fun failedDatabaseWriteRemovesStagedFiles() = runBlocking {
+        coEvery { diaryRepository.addPhoto(any()) } throws IllegalStateException("full")
+        assertTrue(runCatching { backupManager.importFromStream(backupWithPhoto(true).inputStream()) }.isFailure)
+        assertTrue(filesRoot.walk().none { it.isFile })
+    }
+
+    @Test fun restoreRepairsExistingEntryOnlyOnce() = runBlocking {
+        coEvery { diaryRepository.getAllEntriesSync() } returns listOf(
+            DiaryEntry(id = 7L, title = "Trip", body = "B", mood = Mood.CALM, tags = emptyList(),
+                createdAt = 1L, updatedAt = 2L, deletedAt = null)
+        )
+        val photo = slot<Photo>()
+        coEvery { diaryRepository.addPhoto(capture(photo)) } returns Unit
+        every { diaryRepository.getPhotosForEntry(7L) } returns flowOf(emptyList())
+        backupManager.importFromStream(backupWithPhoto(true).inputStream())
+        every { diaryRepository.getPhotosForEntry(7L) } returns flowOf(listOf(photo.captured))
+        backupManager.importFromStream(backupWithPhoto(true).inputStream())
+        coVerify(exactly = 0) { diaryRepository.createEntry(any()) }
+        coVerify(exactly = 1) { diaryRepository.addPhoto(any()) }
+        assertEquals(1, filesRoot.walk().count { it.isFile })
     }
 
     @Test

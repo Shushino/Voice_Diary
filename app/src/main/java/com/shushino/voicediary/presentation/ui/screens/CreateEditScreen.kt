@@ -1,5 +1,6 @@
 package com.shushino.voicediary.presentation.ui.screens
 
+import com.shushino.voicediary.data.manager.mediaUri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -53,24 +54,8 @@ fun CreateEditScreen(
     val imageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        uri?.let {
-            if (state.entryId == null || state.entryId == -1L) {
-                viewModel.saveEntry(autoSave = true)
-                scope.launch {
-                    snackbarHostState.showSnackbar("Saving entry... Try adding the image again.")
-                }
-            } else {
-                state.entryId?.let { entryId ->
-                    scope.launch {
-                        val path = viewModel.copyImageToInternal(context, it)
-                        if (path != null) {
-                            viewModel.addPhoto(entryId, path)
-                        } else {
-                            snackbarHostState.showSnackbar("Couldn't add image.")
-                        }
-                    }
-                }
-            }
+        if (uri != null) scope.launch {
+            if (!viewModel.attachPhoto(context, uri)) snackbarHostState.showSnackbar("Couldn't add image.")
         }
     }
 
@@ -79,24 +64,23 @@ fun CreateEditScreen(
     ) {
         it?.let { uri ->
             scope.launch {
-                state.entryId?.let { entryId ->
-                    audioImportManager.validateAndCopyAudioFile(uri).onSuccess { (filePath, duration) ->
-                        viewModel.addVoiceNote(
-                            VoiceNote(
-                                entryId = entryId,
-                                filePath = filePath,
-                                durationMs = duration,
-                                label = null,
-                                transcript = null,
-                                createdAt = System.currentTimeMillis(),
-                                deletedAt = null
-                            )
+                val entryId = viewModel.ensureEntry()
+                audioImportManager.validateAndCopyAudioFile(uri).onSuccess { (filePath, duration) ->
+                    viewModel.addVoiceNote(
+                        VoiceNote(
+                            entryId = entryId,
+                            filePath = filePath,
+                            durationMs = duration,
+                            label = null,
+                            transcript = null,
+                            createdAt = System.currentTimeMillis(),
+                            deletedAt = null
                         )
-                        snackbarHostState.showSnackbar("Audio file added.")
-                    }.onFailure { error ->
-                        snackbarHostState.showSnackbar(error.message ?: "Failed to add audio file.")
-                    }
-                } ?: snackbarHostState.showSnackbar("Please save the entry before uploading audio.")
+                    )
+                    snackbarHostState.showSnackbar("Audio file added.")
+                }.onFailure { error ->
+                    snackbarHostState.showSnackbar(error.message ?: "Failed to add audio file.")
+                }
             }
         }
     }
@@ -130,7 +114,10 @@ fun CreateEditScreen(
             TopAppBar(
                 title = { Text(if (state.entryId == null) "New Entry" else "Edit Entry") },
                 navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
+                    IconButton(onClick = {
+                        if (state.entryId == null) viewModel.discardDraft()
+                        onNavigateBack()
+                    }) {
                         Icon(Icons.Default.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -149,12 +136,8 @@ fun CreateEditScreen(
             ) {
                 FloatingActionButton(
                     onClick = {
-                        if (state.entryId == null || state.entryId == -1L) {
-                            viewModel.saveEntry(autoSave = true)
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Saving entry... Try recording in a second.")
-                            }
-                        } else {
+                        scope.launch {
+                            viewModel.ensureEntry()
                             showRecordingSheet = true
                         }
                     },
@@ -242,7 +225,7 @@ fun CreateEditScreen(
                     items(photos) { photo ->
                         Box {
                             AsyncImage(
-                                model = photo.filePath,
+                                model = mediaUri(context, photo.filePath),
                                 contentDescription = null,
                                 modifier = Modifier
                                     .size(100.dp)

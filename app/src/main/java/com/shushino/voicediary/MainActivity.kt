@@ -83,7 +83,7 @@ class MainActivity : AppCompatActivity() {
                         startDestination = if (lockManager.isPinSet()) "lock" else "home"
                     } catch (e: Exception) {
                         Log.e("MainActivity", "Crash in LaunchedEffect", e)
-                        startDestination = "home"
+                        startDestination = "lock"
                     }
                 }
 
@@ -116,7 +116,7 @@ class MainActivity : AppCompatActivity() {
                             SettingsScreen(
                                 onNavigateBack = popBackStackSafely,
                                 onNavigateToTrash = { navController.navigate("trash") },
-                                onNavigateToChangePin = { navController.navigate("setup_pin?isChange=true") },
+                                onNavigateToChangePin = { navController.navigate("setup_pin") },
                                 onNavigateToRemovePin = { navController.navigate("setup_pin?remove=true") }
                             )
                         }
@@ -126,32 +126,16 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                         composable(
-                            route = "setup_pin?isChange={isChange}&remove={remove}",
+                            route = "setup_pin?remove={remove}",
                             arguments = listOf(
-                                navArgument("isChange") {
-                                    type = NavType.BoolType
-                                    defaultValue = false
-                                },
                                 navArgument("remove") {
                                     type = NavType.BoolType
                                     defaultValue = false
                                 }
                             )
-                        ) { backStackEntry ->
+                        ) {
                             SetupPinScreen(
-                                onSetupSuccess = {
-                                    val isChange = backStackEntry.arguments?.getBoolean("isChange") ?: false
-                                    val isRemove = backStackEntry.arguments?.getBoolean("remove") ?: false
-                                    if (isChange || isRemove) {
-                                        navController.popBackStack()
-                                    } else {
-                                        navController.navigate("home") {
-                                            popUpTo("setup_pin?isChange={isChange}&remove={remove}") {
-                                                inclusive = true
-                                            }
-                                        }
-                                    }
-                                }
+                                onSetupSuccess = popBackStackSafely
                             )
                         }
                         composable(
@@ -200,7 +184,7 @@ class MainActivity : AppCompatActivity() {
                     LaunchedEffect(isUnlocked) {
                         if (!isUnlocked) {
                             val currentRoute = navController.currentBackStackEntry?.destination?.route
-                            if (currentRoute != null && currentRoute != "lock" && currentRoute != "setup_pin") {
+                            if (currentRoute != null && currentRoute != "lock") {
                                 val destination = if (lockManager.isPinSet()) "lock" else "home"
                                 navController.navigate(destination) {
                                     popUpTo(0) { inclusive = true }

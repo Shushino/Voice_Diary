@@ -1,11 +1,9 @@
 package com.shushino.voicediary.data.manager
 
-import android.content.ContentValues
 import android.content.Context
+import androidx.room.withTransaction
+import com.shushino.voicediary.data.local.database.DiaryDatabase
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.shushino.voicediary.data.model.EntryExportDto
@@ -20,20 +18,19 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import java.io.BufferedOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import javax.inject.Inject
 import javax.inject.Singleton
+
+class RestoreTransaction @Inject constructor(private val database: DiaryDatabase) {
+    suspend fun run(block: suspend () -> Unit) = database.withTransaction { block() }
+}
 
 /** Thrown when there is nothing to export; callers show a friendly message, not a failure. */
 class NoEntriesToExportException :
@@ -46,182 +43,141 @@ class NoEntriesToExportException :
 @Singleton
 class BackupManager @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val diaryRepository: DiaryRepository
+    private val diaryRepository: DiaryRepository,
+    private val files: PrivateFiles,
+    private val transaction: RestoreTransaction
 ) {
 
     private val gson = Gson()
 
-    /**
-     * Exports all active entries to Downloads as a `.vdiary` zip.
-     * @return number of entries exported
-     */
     suspend fun exportAllEntries(
-        includeAudio: Boolean = true,
-        includeImages: Boolean = true
+        destination: Uri, password: String, includeAudio: Boolean, includeImages: Boolean
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val entries = diaryRepository.getAllActiveEntriesSync()
-            if (entries.isEmpty()) {
-                throw NoEntriesToExportException()
-            }
-
-            val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-            val fileName = "voicediary_backup_$timestamp.vdiary"
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val resolver = context.contentResolver
-                val contentValues = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
-                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                }
-                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-                    ?: error("Failed to create export file")
-                resolver.openOutputStream(uri)?.use { os ->
-                    ZipOutputStream(os).use { zos ->
-                        writeEntriesToZip(entries, zos, includeAudio, includeImages)
-                    }
-                } ?: error("Failed to open export stream")
-            } else {
-                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                val file = File(downloadsDir, fileName)
-                FileOutputStream(file).use { fos ->
-                    ZipOutputStream(fos).use { zos ->
-                        writeEntriesToZip(entries, zos, includeAudio, includeImages)
-                    }
-                }
+            if (entries.isEmpty()) throw NoEntriesToExportException()
+            val output = context.contentResolver.openOutputStream(destination, "wt")
+                ?: error("Cannot write to destination")
+            output.use {
+                exportToStream(entries, BackupEnvelope.encrypt(it, password), includeAudio, includeImages)
             }
             entries.size
         }
     }
 
-    /**
-     * Imports a `.vdiary` backup from a content [uri].
-     */
-    suspend fun importBackup(uri: Uri): Result<Unit> = runCatching {
-        val inputStream = context.contentResolver.openInputStream(uri)
-            ?: error("Failed to open file")
-        importFromStream(inputStream)
+    suspend fun importBackup(uri: Uri, password: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val input = context.contentResolver.openInputStream(uri) ?: error("Cannot open file")
+            input.use { importFromStream(BackupEnvelope.decrypt(it, password)) }
+        }
     }
 
-    /**
-     * Stream-based import for unit tests and content-resolver callers.
-     *
-     * Entries that already exist in the database (active or trashed) are skipped, so
-     * re-importing a backup on the same device no longer duplicates every entry; their
-     * media files are skipped too. "Already exists" means the same creation time, title
-     * and body. Database ids are NOT compared: they are auto-numbered per install, so a
-     * backup from another phone reuses the same small numbers for different entries.
-     *
-     * @param filesRoot app files directory (defaults to [Context.getFilesDir])
-     */
-    suspend fun importFromStream(
-        inputStream: InputStream,
-        filesRoot: File = context.filesDir
+    // Stage encrypted media before touching Room. Even the trailing authenticated
+    // segments must be consumed, since ZipInputStream stops at the central directory.
+    internal suspend fun importFromStream(
+        inputStream: InputStream, filesRoot: File = context.filesDir
     ) = withContext(Dispatchers.IO) {
-        ZipInputStream(inputStream).use { zipInputStream ->
-            var zipEntry: ZipEntry? = zipInputStream.nextEntry
-            if (zipEntry == null || zipEntry.name != "manifest.json") {
-                error("Invalid backup: manifest.json must be the first entry")
-            }
-
-            val manifestJson = zipInputStream.readBytes().decodeToString()
-            zipInputStream.closeEntry()
-
-            val entries: List<EntryExportDto> = gson.fromJson(
-                manifestJson,
-                object : TypeToken<List<EntryExportDto>>() {}.type
-            )
-
-            val existingKeys = diaryRepository.getAllEntriesSync()
-                .map { entryKey(it.createdAt, it.title, it.body) }
-                .toSet()
-
-            val entryMap = mutableMapOf<Long, Long>()
-            entries.forEach { dto ->
-                if (entryKey(dto.createdAt, dto.title, dto.body) in existingKeys) return@forEach
-                val newEntryId = diaryRepository.createEntry(
-                    DiaryEntry(
-                        title = dto.title,
-                        body = dto.body,
-                        mood = Mood.valueOf(dto.mood),
-                        tags = dto.tags,
-                        createdAt = dto.createdAt,
-                        updatedAt = dto.updatedAt,
-                        deletedAt = null
-                    )
+        val staged = mutableMapOf<String, File>()
+        val unused = mutableListOf<File>()
+        try {
+            val entries = ZipInputStream(inputStream).use { zip ->
+                require(zip.nextEntry?.name == "manifest.json") { "Expected manifest.json first" }
+                val manifest = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val count = zip.read(buffer)
+                    if (count < 0) break
+                    require(manifest.size() + count <= 32 * 1024 * 1024) { "Manifest too large" }
+                    manifest.write(buffer, 0, count)
+                }
+                val items: List<EntryExportDto> = gson.fromJson(
+                    manifest.toString("UTF-8"), object : TypeToken<List<EntryExportDto>>() {}.type
                 )
-                entryMap[dto.id] = newEntryId
+                require(items.distinctBy { it.id }.size == items.size) { "Duplicate entry ID" }
+                val expected = mutableSetOf<String>()
+                for (item in items) {
+                    Mood.valueOf(item.mood)
+                    item.voiceNotes.forEach { require(expected.add("audio/${item.id}_${it.originalFilename}")) }
+                    item.photos.forEach { require(expected.add("photos/${item.id}_${it.originalFilename}")) }
+                }
+                while (true) {
+                    val name = zip.nextEntry?.name ?: break
+                    require(expected.remove(name)) { "Unexpected or duplicate attachment" }
+                    val audio = name.startsWith("audio/")
+                    val dir = File(filesRoot, if (audio) "voicenotes" else "photos")
+                    val dest = File(dir, buildImportedFileName(if (audio) "audio" else "photo", name.substringAfter('_')))
+                    staged[name] = dest
+                    files.write(dest, zip)
+                }
+                require(expected.isEmpty()) { "Backup is missing attachments" }
+                while (inputStream.read(buffer) >= 0) Unit
+                items
             }
 
-            zipEntry = zipInputStream.nextEntry
-            while (zipEntry != null) {
-                val entryName = zipEntry.name
-                if (entryName.startsWith("audio/") || entryName.startsWith("photos/")) {
-                    val isAudio = entryName.startsWith("audio/")
-                    val parts = entryName.split('/')
-                    if (parts.size == 2) {
-                        val fileName = parts[1]
-                        val oldEntryId = fileName.substringBefore('_').toLongOrNull()
-                        val originalName = fileName.substringAfter('_')
-
-                        val newEntryId = entryMap[oldEntryId]
-                        if (newEntryId != null) {
-                            val subDir = if (isAudio) "voicenotes" else "photos"
-                            val destDir = File(filesRoot, subDir)
-                            if (!destDir.exists()) destDir.mkdirs()
-
-                            val destFile = File(
-                                destDir,
-                                buildImportedFileName(if (isAudio) "audio" else "photo", originalName)
-                            )
-
-                            FileOutputStream(destFile).use { fos ->
-                                BufferedOutputStream(fos).use { bos ->
-                                    zipInputStream.copyTo(bos)
-                                }
-                            }
-
-                            if (isAudio) {
-                                val dto = entries.find { it.id == oldEntryId }
-                                val vnDto = dto?.voiceNotes?.find { it.originalFilename == originalName }
-                                if (vnDto != null) {
-                                    diaryRepository.addVoiceNote(
-                                        VoiceNote(
-                                            entryId = newEntryId,
-                                            filePath = destFile.absolutePath,
-                                            durationMs = vnDto.durationMs,
-                                            label = vnDto.label,
-                                            transcript = vnDto.transcript,
-                                            createdAt = if (vnDto.createdAt > 0) vnDto.createdAt else System.currentTimeMillis(),
-                                            deletedAt = null
-                                        )
-                                    )
-                                }
-                            } else {
-                                val dto = entries.find { it.id == oldEntryId }
-                                val phDto = dto?.photos?.find { it.originalFilename == originalName }
-                                diaryRepository.addPhoto(
-                                    Photo(
-                                        entryId = newEntryId,
-                                        filePath = destFile.absolutePath,
-                                        createdAt = if (phDto != null && phDto.createdAt > 0) phDto.createdAt else System.currentTimeMillis()
-                                    )
-                                )
-                            }
-                        }
+            transaction.run {
+                val existing = diaryRepository.getAllEntriesSync().associateBy {
+                    entryKey(it.createdAt, it.title, it.body)
+                }
+                for (item in entries) {
+                    val old = existing[entryKey(item.createdAt, item.title, item.body)]
+                    val id = old?.id ?: diaryRepository.createEntry(DiaryEntry(
+                        title = item.title, body = item.body, mood = Mood.valueOf(item.mood),
+                        tags = item.tags, createdAt = item.createdAt, updatedAt = item.updatedAt, deletedAt = null
+                    ))
+                    // Match by content because restored file names change. Treat duplicate
+                    // clips as a multiset to preserve intentionally repeated attachments.
+                    val audio = if (old != null && item.voiceNotes.isNotEmpty())
+                        fingerprints(diaryRepository.getVoiceNotesForEntry(id).first().map { it.filePath })
+                    else mutableListOf()
+                    val photos = if (old != null && item.photos.isNotEmpty())
+                        fingerprints(diaryRepository.getPhotosForEntry(id).first().map { it.filePath })
+                    else mutableListOf()
+                    for (note in item.voiceNotes) {
+                        val dest = staged.getValue("audio/${item.id}_${note.originalFilename}")
+                        if (audio.isNotEmpty() && audio.remove(fingerprint(dest))) unused.add(dest)
+                        else diaryRepository.addVoiceNote(VoiceNote(
+                            entryId = id, filePath = dest.absolutePath, durationMs = note.durationMs,
+                            label = note.label, transcript = note.transcript,
+                            createdAt = note.createdAt.takeIf { it > 0 } ?: System.currentTimeMillis(), deletedAt = null
+                        ))
+                    }
+                    for (photo in item.photos) {
+                        val dest = staged.getValue("photos/${item.id}_${photo.originalFilename}")
+                        if (photos.isNotEmpty() && photos.remove(fingerprint(dest))) unused.add(dest)
+                        else diaryRepository.addPhoto(Photo(
+                            entryId = id, filePath = dest.absolutePath,
+                            createdAt = photo.createdAt.takeIf { it > 0 } ?: System.currentTimeMillis()
+                        ))
                     }
                 }
-                zipInputStream.closeEntry()
-                zipEntry = zipInputStream.nextEntry
+            }
+        } catch (failure: Throwable) {
+            staged.values.forEach { it.delete() }
+            throw failure
+        }
+        unused.forEach { it.delete() }
+    }
+
+    private fun fingerprints(paths: List<String>) =
+        paths.map { File(it) }.filter { it.isFile }.map { fingerprint(it) }.toMutableList()
+
+    private fun fingerprint(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        files.read(file).use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                digest.update(buffer, 0, n)
             }
         }
+        return java.util.Base64.getEncoder().encodeToString(digest.digest())
     }
 
     /**
      * Writes a backup zip to [outputStream]. Exposed for round-trip unit tests.
      */
-    suspend fun exportToStream(
+    internal suspend fun exportToStream(
         entries: List<DiaryEntry>,
         outputStream: OutputStream,
         includeAudio: Boolean = true,
@@ -232,7 +188,7 @@ class BackupManager @Inject constructor(
         }
     }
 
-    suspend fun writeEntriesToZip(
+    private suspend fun writeEntriesToZip(
         entries: List<DiaryEntry>,
         zos: ZipOutputStream,
         includeAudio: Boolean,
@@ -288,26 +244,20 @@ class BackupManager @Inject constructor(
         }
 
         zos.putNextEntry(ZipEntry("manifest.json"))
-        zos.write(gson.toJson(exportDtos).toByteArray())
+        val manifest = gson.toJson(exportDtos).toByteArray()
+        require(manifest.size <= 32 * 1024 * 1024) { "Manifest too large" }
+        zos.write(manifest)
         zos.closeEntry()
 
         filesToInclude.forEach { (zipPath, localPath) ->
-            try {
-                val file = File(localPath)
-                if (file.exists()) {
-                    zos.putNextEntry(ZipEntry(zipPath))
-                    file.inputStream().use { it.copyTo(zos) }
-                    zos.closeEntry()
-                }
-            } catch (_: Exception) {
-                // Skip unreadable media; keep backup usable
-            }
+            zos.putNextEntry(ZipEntry(zipPath))
+            files.read(File(localPath)).use { it.copyTo(zos) }
+            zos.closeEntry()
         }
     }
 
-    /** Identity of an entry across devices (see [importFromStream]). */
-    private fun entryKey(createdAt: Long, title: String?, body: String): String =
-        "$createdAt|${title.orEmpty()}|$body"
+    private fun entryKey(createdAt: Long, title: String?, body: String) =
+        Triple(createdAt, title.orEmpty(), body)
 
     fun buildImportedFileName(prefix: String, originalFilename: String): String {
         val baseName = originalFilename

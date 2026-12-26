@@ -81,6 +81,7 @@ class EntryDetailViewModel @Inject constructor(
     val transcribingVoiceNotes: StateFlow<Set<Long>> = _transcribingVoiceNotes.asStateFlow()
 
     fun transcribeVoiceNote(voiceNote: VoiceNote) {
+        if (_transcribingVoiceNotes.value.isNotEmpty()) return
         _transcribingVoiceNotes.update { it + voiceNote.id }
         speechTranscriptManager.transcribeFile(
             filePath = voiceNote.filePath,

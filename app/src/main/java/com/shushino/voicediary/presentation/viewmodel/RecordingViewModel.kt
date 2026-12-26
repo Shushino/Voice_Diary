@@ -1,6 +1,7 @@
 package com.shushino.voicediary.presentation.viewmodel
 
 import android.os.SystemClock
+import com.shushino.voicediary.data.manager.VoiceGain
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.shushino.voicediary.data.manager.AudioRecorderManager
@@ -19,7 +20,9 @@ import java.io.File
 import javax.inject.Inject
 
 data class RecordingUiState(
+    val gainDb: Int = VoiceGain.DEFAULT_DB,
     val isRecording: Boolean = false,
+    val isSaving: Boolean = false,
     val isPaused: Boolean = false,
     val elapsedMs: Long = 0L,
     val amplitudes: List<Float> = emptyList(),
@@ -29,6 +32,8 @@ data class RecordingUiState(
 
 @HiltViewModel
 class RecordingViewModel @Inject constructor(
+    @dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context,
+    private val files: com.shushino.voicediary.data.manager.PrivateFiles,
     private val recorderManager: AudioRecorderManager,
     private val diaryRepository: DiaryRepository
 ) : ViewModel() {
@@ -41,7 +46,8 @@ class RecordingViewModel @Inject constructor(
 
     private var timerJob: Job? = null
     private var samplerJob: Job? = null
-    private var currentOutputPath: String? = null
+    private var recording: java.io.RandomAccessFile? = null
+    private var recordingName: String? = null
 
     // Real elapsed recording time (excluding pauses), immune to timer drift.
     private var accumulatedMs = 0L
@@ -51,11 +57,22 @@ class RecordingViewModel @Inject constructor(
     private fun currentElapsedMs(): Long =
         accumulatedMs + if (segmentStartRealtime > 0) SystemClock.elapsedRealtime() - segmentStartRealtime else 0L
 
+    fun adjustGain(step: Int) {
+        val choices = VoiceGain.presets
+        val index = choices.indexOf(state.value.gainDb)
+        val db = choices[(index + step).coerceIn(choices.indices)]
+        recorderManager.setGain(db)
+        _state.update { it.copy(gainDb = db) }
+    }
+
     fun start(outputPath: String) {
-        currentOutputPath = outputPath
+        check(recording == null && !_state.value.isSaving)
+        val file = File(outputPath)
+        recorderManager.setGain(state.value.gainDb)
+        recording = recorderManager.startRecording(file)
+        recordingName = file.name
         accumulatedMs = 0L
         autoStopTriggered = false
-        recorderManager.startRecording(outputPath)
         segmentStartRealtime = SystemClock.elapsedRealtime()
         _state.update {
             it.copy(
@@ -97,31 +114,49 @@ class RecordingViewModel @Inject constructor(
         _state.update { it.copy(isRecording = false) }
         stopJobs()
 
-        val path = currentOutputPath
+        val source = recording
+        recording = null
+        val name = recordingName
         val duration = currentElapsedMs()
         val stopped = recorderManager.stopRecording()
 
-        if (!stopped || path == null) {
+        if (!stopped || source == null || name == null) {
             // No usable audio was captured (e.g. sub-second recording) — clean up the
             // empty file instead of saving a broken voice note.
-            path?.let { File(it).delete() }
+            source?.close()
             _state.update { it.copy(isPaused = false, isFinished = true) }
             viewModelScope.launch { _eventFlow.emit(RecordingEvent.RecordingTooShort) }
             return
         }
 
+        _state.update { it.copy(isSaving = true) }
         viewModelScope.launch {
-            diaryRepository.addVoiceNote(
-                VoiceNote(
-                    entryId = entryId,
-                    filePath = path,
-                    durationMs = duration,
-                    createdAt = System.currentTimeMillis(),
-                    label = null,
-                    transcript = null,
-                    deletedAt = null
+            val dest = File(context.filesDir, "voicenotes/$name")
+            try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    source.seek(0)
+                    files.write(dest, java.nio.channels.Channels.newInputStream(source.channel))
+                }
+                diaryRepository.addVoiceNote(
+                    VoiceNote(
+                        entryId = entryId,
+                        filePath = dest.absolutePath,
+                        durationMs = duration,
+                        createdAt = System.currentTimeMillis(),
+                        label = null,
+                        transcript = null,
+                        deletedAt = null
+                    )
                 )
-            )
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                dest.delete()
+                _eventFlow.emit(RecordingEvent.SaveFailed)
+                return@launch
+            } finally {
+                source.close()
+                _state.update { it.copy(isSaving = false) }
+            }
             _state.update { it.copy(isPaused = false, isFinished = true) }
             _eventFlow.emit(RecordingEvent.Saved)
         }
@@ -130,15 +165,16 @@ class RecordingViewModel @Inject constructor(
     fun discard() {
         if (_state.value.isRecording) {
             recorderManager.stopRecording()
+            recording?.close()
         }
-        currentOutputPath?.let { File(it).delete() }
-        stopJobs()
-        _state.update { it.copy(isRecording = false, isPaused = false, isFinished = true) }
+        reset()
     }
 
     fun reset() {
+        recording = null
+        recordingName = null
         stopJobs()
-        _state.update { RecordingUiState() }
+        _state.update { RecordingUiState(gainDb = it.gainDb) }
     }
 
     private fun startTimer() {
@@ -174,6 +210,11 @@ class RecordingViewModel @Inject constructor(
         samplerJob = viewModelScope.launch {
             while (true) {
                 delay(100)
+                if (recorderManager.hasFailed()) {
+                    discard()
+                    viewModelScope.launch { _eventFlow.emit(RecordingEvent.SaveFailed) }
+                    return@launch
+                }
                 val amplitude = recorderManager.getAmplitude().toFloat()
                 _state.update {
                     val newAmplitudes = (it.amplitudes + amplitude).takeLast(50)
@@ -192,7 +233,7 @@ class RecordingViewModel @Inject constructor(
         stopJobs()
         if (_state.value.isRecording) {
             recorderManager.stopRecording()
-            currentOutputPath?.let { File(it).delete() } // Discard incomplete recording
+            recording?.close() // Discard incomplete recording
         }
         super.onCleared()
     }
@@ -203,6 +244,7 @@ class RecordingViewModel @Inject constructor(
     }
 
     sealed class RecordingEvent {
+        object SaveFailed : RecordingEvent()
         object Saved : RecordingEvent()
         object MaxDurationReached : RecordingEvent()
 

@@ -22,24 +22,27 @@ class SetupPinViewModel @Inject constructor(
     /** True when the user came from "Remove PIN" (verify current PIN, then clear it). */
     private val removeMode: Boolean = savedStateHandle.get<Boolean>("remove") ?: false
 
-    /** True when changing an existing PIN (must verify the current one first). */
-    private val changeMode: Boolean = savedStateHandle.get<Boolean>("isChange") ?: false
+    private val _state = MutableStateFlow(SetupPinUiState(busy = true, removeMode = removeMode))
 
-    private val _state = MutableStateFlow(
-        SetupPinUiState(
-            // Changing or removing a PIN requires proving the current one first.
-            currentStep = if (removeMode || changeMode) SetupPinStep.VERIFY_CURRENT else SetupPinStep.CHOOSE_PIN,
-            removeMode = removeMode
-        )
-    )
+    init {
+        viewModelScope.launch {
+            val verify = removeMode || lockManager.isPinSet()
+            _state.update { it.copy(
+                busy = false,
+                currentStep = if (verify) SetupPinStep.VERIFY_CURRENT else SetupPinStep.CHOOSE_PIN
+            ) }
+        }
+    }
+
     val state: StateFlow<SetupPinUiState> = _state.asStateFlow()
 
     private var firstPin: String? = null
 
     fun onDigitEntered(digit: Char) {
-        if (_state.value.pinInput.length < 4) {
+        if (!_state.value.busy && digit in '0'..'9' && _state.value.pinInput.length < 4) {
             _state.update { it.copy(pinInput = it.pinInput + digit, errorMessage = null) }
             if (_state.value.pinInput.length == 4) {
+                _state.update { it.copy(busy = true) }
                 viewModelScope.launch {
                     delay(200)
                     when (_state.value.currentStep) {
@@ -73,13 +76,14 @@ class SetupPinViewModel @Inject constructor(
                             }
                         }
                     }
+                    _state.update { it.copy(busy = it.finished) }
                 }
             }
         }
     }
 
     fun onDelete() {
-        if (_state.value.pinInput.isNotEmpty()) {
+        if (!_state.value.busy && _state.value.pinInput.isNotEmpty()) {
             _state.update { it.copy(pinInput = it.pinInput.dropLast(1), errorMessage = null) }
         }
     }
@@ -90,6 +94,7 @@ class SetupPinViewModel @Inject constructor(
 }
 
 data class SetupPinUiState(
+    val busy: Boolean = false,
     val currentStep: SetupPinViewModel.SetupPinStep = SetupPinViewModel.SetupPinStep.CHOOSE_PIN,
     val pinInput: String = "",
     val errorMessage: String? = null,

@@ -8,8 +8,7 @@ app/build/
 .gradle/
 
 # IDE - IntelliJ / Android Studio
-.idea/*
-!.idea/vcs.xml
+.idea/
 *.iml
 
 # Local configuration

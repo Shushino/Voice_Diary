@@ -1,5 +1,10 @@
 package com.shushino.voicediary.presentation.ui.components
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.rememberLauncherForActivityResult
+import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -290,8 +295,17 @@ fun VoiceNoteCard(
                             Icon(Icons.Default.Share, contentDescription = "Share recording")
                         }
 
-                        // Transcription button hidden: on-device transcription is still a
-                        // stub (SpeechTranscriptManager always reports an error).
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            val permission = rememberLauncherForActivityResult(
+                                ActivityResultContracts.RequestPermission()
+                            ) { granted ->
+                                if (granted) onTranscribe(voiceNote)
+                                else Toast.makeText(context, "Speech recognition needs audio permission", Toast.LENGTH_SHORT).show()
+                            }
+                            TextButton(enabled = !isTranscribing, onClick = {
+                                permission.launch(Manifest.permission.RECORD_AUDIO)
+                            }) { Text(if (isTranscribing) "Listening..." else "Transcribe") }
+                        }
                     } else {
                         Spacer(modifier = Modifier.width(48.dp))
                     }

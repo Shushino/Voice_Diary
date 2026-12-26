@@ -43,8 +43,7 @@
 -dontwarn androidx.room.paging.**
 
 # SQLCipher
--keep class net.sqlcipher.** { *; }
--keep class net.sqlcipher.database.** { *; }
+-keep class net.zetetic.database.** { *; }
 
 # Hilt
 -keep class dagger.hilt.** { *; }

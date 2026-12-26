@@ -1,5 +1,6 @@
 package com.shushino.voicediary.presentation.ui.components
 
+import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -28,7 +29,8 @@ import androidx.compose.ui.platform.LocalContext
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberPermissionState
-import com.google.accompanist.permissions.shouldShowRationale
+import com.shushino.voicediary.data.manager.VoiceGain
+import kotlin.math.log10
 import com.shushino.voicediary.presentation.viewmodel.RecordingViewModel
 import kotlinx.coroutines.flow.collectLatest
 import java.io.File
@@ -52,11 +54,18 @@ fun RecordingBottomSheet(
     // Observe permission status changes
     LaunchedEffect(audioPermissionState.status) {
         if (audioPermissionState.status.isGranted && !state.isRecording && !state.isFinished) {
-            val voiceNotesDir = File(context.filesDir, "voicenotes")
+            showPermissionDeniedMessage = false
+            val voiceNotesDir = File(context.cacheDir, "recording")
             if (!voiceNotesDir.exists()) voiceNotesDir.mkdirs()
             val fileName = "rec_${System.currentTimeMillis()}.m4a"
-            viewModel.start(File(voiceNotesDir, fileName).absolutePath)
-        } else if (!audioPermissionState.status.isGranted && !audioPermissionState.status.shouldShowRationale) {
+            try {
+                viewModel.start(File(voiceNotesDir, fileName).absolutePath)
+            } catch (error: Exception) {
+                Toast.makeText(context, "Could not start the microphone", Toast.LENGTH_LONG).show()
+                viewModel.reset()
+                onDismiss()
+            }
+        } else if (!audioPermissionState.status.isGranted) {
             showPermissionDeniedMessage = true
         }
     }
@@ -71,6 +80,11 @@ fun RecordingBottomSheet(
     LaunchedEffect(Unit) {
         viewModel.eventFlow.collectLatest { event ->
             when (event) {
+                RecordingViewModel.RecordingEvent.SaveFailed -> {
+                    Toast.makeText(context, "Recording could not be saved", Toast.LENGTH_LONG).show()
+                    viewModel.reset()
+                    onDismiss()
+                }
                 RecordingViewModel.RecordingEvent.Saved -> {
                     onSaved()
                     // Reset so reopening the sheet starts a fresh recording
@@ -92,6 +106,7 @@ fun RecordingBottomSheet(
 
     ModalBottomSheet(
         onDismissRequest = {
+            if (state.isSaving) return@ModalBottomSheet
             if (state.isRecording) {
                 viewModel.discard()
             }
@@ -146,7 +161,28 @@ fun RecordingBottomSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
+            if (state.isRecording) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = { viewModel.adjustGain(-1) },
+                        enabled = state.gainDb > VoiceGain.presets.first()
+                    ) { Text("-3 dB") }
+                    Text(
+                        "Mic gain " + (if (state.gainDb > 0) "+" else "") + state.gainDb + " dB",
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
+                    OutlinedButton(
+                        onClick = { viewModel.adjustGain(1) },
+                        enabled = state.gainDb < VoiceGain.presets.last()
+                    ) { Text("+3 dB") }
+                }
+                val recent = state.amplitudes.takeLast(30)
+                if (!state.isPaused && recent.size == 30 && recent.all { it < 104f }) {
+                    Text("Very quiet input. Check the microphone.", color = MaterialTheme.colorScheme.error)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -154,6 +190,7 @@ fun RecordingBottomSheet(
             ) {
                 // Discard
                 IconButton(
+                    enabled = !state.isSaving,
                     onClick = {
                         viewModel.discard()
                         onDismiss()
@@ -232,10 +269,11 @@ fun WaveformVisualizer(
         val width = size.width
         val height = size.height
         val barWidth = width / 100f // 50 bars, with gaps
-        val maxAmplitude = 32767f // MediaRecorder max amplitude approx
+        val maxAmplitude = 32768f
 
         amplitudes.forEachIndexed { index, amplitude ->
-            val normalizedAmplitude = (amplitude / maxAmplitude).coerceIn(0.05f, 1f)
+            val db = 20f * log10(amplitude.coerceAtLeast(1f) / maxAmplitude)
+            val normalizedAmplitude = (1f + db / 60f).coerceIn(0.02f, 1f)
             val barHeight = height * normalizedAmplitude
             
             val x = (index * width / 50f) + (width / 100f)

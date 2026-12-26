@@ -1,5 +1,10 @@
 package com.shushino.voicediary.presentation.ui.screens
 
+import android.net.Uri
+import android.Manifest
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import android.app.TimePickerDialog
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -51,7 +56,7 @@ fun SettingsContent(
     onFontSizeSelected: (FontSize) -> Unit,
     onPaletteSelected: (ColorPalette) -> Unit,
     onToggleBiometric: (Boolean) -> Unit,
-    onExportEntries: (Boolean, Boolean) -> Unit,
+    onExportEntries: (Boolean, Boolean, String) -> Unit,
     onImportBackup: () -> Unit,
     isPermissionGranted: Boolean = false,
     onLaunchPermissionRequest: () -> Unit = {}
@@ -85,11 +90,16 @@ fun SettingsContent(
     }
 
     if (showExportDialog) {
+        var password by remember { mutableStateOf("") }
+        var confirmation by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showExportDialog = false },
             title = { Text("Export Options") },
             text = {
                 Column {
+                    Text("Choose at least 12 characters. You need this password to restore the backup. It cannot be recovered.")
+                    PasswordField("Backup password", password) { password = it }
+                    PasswordField("Confirm password", confirmation) { confirmation = it }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth().clickable { includeAudio = !includeAudio }
@@ -107,8 +117,8 @@ fun SettingsContent(
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    onExportEntries(includeAudio, includeImages)
+                TextButton(enabled = password.trim().length >= 12 && password == confirmation, onClick = {
+                    onExportEntries(includeAudio, includeImages, password)
                     showExportDialog = false
                 }) {
                     Text("Export")
@@ -268,7 +278,7 @@ fun SettingsContent(
             )
             ListItem(
                 headlineContent = { Text("Export all entries") },
-                supportingContent = { Text(if (isBackupBusy) "Working…" else "Save as .vdiary backup in Downloads") },
+                supportingContent = { Text(if (isBackupBusy) "Working…" else "Choose where to save an encrypted .vdiary backup") },
                 trailingContent = {
                     OutlinedButton(onClick = { showExportDialog = true }, enabled = !isBackupBusy) {
                         Text("Export")
@@ -315,7 +325,7 @@ fun SettingsContent(
                         "• Jetpack Compose\n" +
                         "• Hilt & Dagger\n" +
                         "• Room Persistence Library\n" +
-                        "• SQLCipher (Zetetic)\n" +
+                        "\u2022 SQLCipher (Zetetic) and Google Tink\n" +
                         "• Media3 ExoPlayer\n" +
                         "• Kotlin Coroutines & Flow\n" +
                         "• DataStore\n" +
@@ -408,7 +418,7 @@ fun SettingsScreen(
     }
 
     val notificationPermissionState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        rememberPermissionState(android.Manifest.permission.POST_NOTIFICATIONS)
+        rememberPermissionState(Manifest.permission.POST_NOTIFICATIONS)
     } else {
         null
     }
@@ -424,10 +434,40 @@ fun SettingsScreen(
         }
     }
 
+    var pendingImport by remember { mutableStateOf<Uri?>(null) }
+    var pendingExport by remember { mutableStateOf<Triple<Boolean, Boolean, String>?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val options = pendingExport
+        pendingExport = null
+        if (uri != null && options != null) viewModel.exportAllEntries(uri, options.third, options.first, options.second)
+    }
+
+    pendingImport?.let { uri ->
+        var password by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { pendingImport = null },
+            title = { Text("Restore backup") },
+            text = {
+                Column {
+                    Text("Leave blank only for older, unencrypted backups.")
+                    PasswordField("Backup password", password) { password = it }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingImport = null
+                    viewModel.importBackup(uri, password)
+                }) { Text("Restore") }
+            },
+            dismissButton = { TextButton(onClick = { pendingImport = null }) { Text("Cancel") } }
+        )
+    }
     val importLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        uri?.let { viewModel.importBackup(it) }
+        pendingImport = uri
     }
 
     Scaffold(
@@ -448,7 +488,10 @@ fun SettingsScreen(
                 onFontSizeSelected = { viewModel.setFontSize(it) },
                 onPaletteSelected = { viewModel.setColorPalette(it) },
                 onToggleBiometric = { viewModel.setBiometricEnabled(it) },
-                onExportEntries = { audio, images -> viewModel.exportAllEntries(audio, images) },
+                onExportEntries = { audio, images, password ->
+                    pendingExport = Triple(audio, images, password)
+                    exportLauncher.launch("voicediary_${System.currentTimeMillis()}.vdiary")
+                },
                 onImportBackup = { importLauncher.launch(arrayOf("application/octet-stream", "application/zip")) },
                 isPermissionGranted = permissionGranted,
                 onLaunchPermissionRequest = {
@@ -459,4 +502,15 @@ fun SettingsScreen(
         }
     }
 
+}
+
+@Composable
+private fun PasswordField(label: String, value: String, onChange: (String) -> Unit) {
+    OutlinedTextField(
+        value, onChange, singleLine = true, label = { Text(label) },
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Password
+        )
+    )
 }

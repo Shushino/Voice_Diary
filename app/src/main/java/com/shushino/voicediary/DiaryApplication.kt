@@ -29,10 +29,25 @@ class DiaryApplication : Application(), Configuration.Provider {
     @Inject
     lateinit var reminderScheduler: ReminderScheduler
 
+    @Inject lateinit var drafts: com.shushino.voicediary.data.manager.DraftManager
+
     override fun onCreate() {
         super.onCreate()
         notificationHelper.createChannels()
         reconcileReminders()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching { drafts.migrate() }.onFailure { android.util.Log.w("VoiceDiary", "Draft upgrade deferred") }
+            val storage = com.shushino.voicediary.data.manager.PrivateFiles(this@DiaryApplication)
+            for (folder in listOf("photos", "voicenotes")) {
+                filesDir.resolve(folder).listFiles()?.forEach { file ->
+                    if (file.isFile && !file.name.startsWith(".")) {
+                        runCatching { storage.upgrade(file) }.onFailure {
+                            android.util.Log.w("VoiceDiary", "Media upgrade deferred")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /**

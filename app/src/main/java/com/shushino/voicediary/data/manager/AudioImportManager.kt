@@ -8,7 +8,6 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -85,12 +84,10 @@ class AudioImportManager @Inject constructor(
                 val inputStream = contentResolver.openInputStream(uri)
                     ?: throw IOException("Failed to open input stream")
                 inputStream.use { input ->
-                    FileOutputStream(destinationFile).use { outputStream ->
-                        input.copyTo(outputStream)
-                    }
+                    PrivateFiles(context).write(destinationFile, input, MAX_FILE_SIZE_BYTES.toLong())
                 }
 
-                val duration = getAudioDuration(destinationFile.absolutePath)
+                val duration = getAudioDuration(uri)
 
                 destinationFile.absolutePath to duration
             }
@@ -108,10 +105,10 @@ class AudioImportManager @Inject constructor(
         } ?: 0L
     }
 
-    private fun getAudioDuration(filePath: String): Long {
+    private fun getAudioDuration(uri: Uri): Long {
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(filePath)
+            retriever.setDataSource(context, uri)
             val durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
             durationStr?.toLongOrNull() ?: 0L
         } catch (e: Exception) {

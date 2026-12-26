@@ -14,7 +14,7 @@ import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
-import net.sqlcipher.database.SupportFactory
+import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -46,7 +46,8 @@ object DatabaseModule {
     @Singleton
     fun provideDiaryDatabase(app: Application): DiaryDatabase {
         val passphrase = getOrCreateDatabaseKey(app)
-        val factory = SupportFactory(passphrase)
+        System.loadLibrary("sqlcipher")
+        val factory = SupportOpenHelperFactory(passphrase)
 
         return Room.databaseBuilder(
             app,
@@ -55,9 +56,6 @@ object DatabaseModule {
         )
             .openHelperFactory(factory)
             .addMigrations(MIGRATION_1_2)
-            // TODO: Prefer real Migration(N, N+1) for any future schema bumps once schemas are exported.
-            // Keep destructive only as a last resort for unexpected/corrupt version jumps.
-            .fallbackToDestructiveMigration(dropAllTables = true)
             .build()
     }
 
@@ -73,8 +71,9 @@ object DatabaseModule {
     @Singleton
     fun providePhotoDao(db: DiaryDatabase): PhotoDao = db.photoDao()
 
-    private fun getOrCreateDatabaseKey(app: Application): ByteArray {
-        val prefs = app.getSharedPreferences(DATABASE_KEY_PREFS, Context.MODE_PRIVATE)
+    @Synchronized
+    internal fun getOrCreateDatabaseKey(app: Context, name: String = DATABASE_KEY_PREFS): ByteArray {
+        val prefs = app.getSharedPreferences(name, Context.MODE_PRIVATE)
         val encryptedKeyBase64 = prefs.getString(ENCRYPTED_KEY, null)
         val ivBase64 = prefs.getString(KEY_IV, null)
 
@@ -87,10 +86,10 @@ object DatabaseModule {
         java.security.SecureRandom().nextBytes(key)
 
         val (encryptedKey, iv) = encryptDatabaseKey(key)
-        prefs.edit()
+        check(prefs.edit()
             .putString(ENCRYPTED_KEY, encryptedKey)
             .putString(KEY_IV, iv)
-            .apply()
+            .commit()) { "Unable to persist key" }
 
         return key
     }

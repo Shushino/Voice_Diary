@@ -21,13 +21,15 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class CreateEditViewModel @Inject constructor(
     private val diaryRepository: DiaryRepository,
+    private val files: com.shushino.voicediary.data.manager.PrivateFiles,
     private val draftManager: DraftManager,
     savedStateHandle: SavedStateHandle
 ) : ViewModel() {
@@ -160,15 +162,16 @@ class CreateEditViewModel @Inject constructor(
         }
     }
 
-    fun addPhoto(entryId: Long, filePath: String) {
-        viewModelScope.launch {
-            diaryRepository.addPhoto(
-                Photo(
-                    entryId = entryId,
-                    filePath = filePath,
-                    createdAt = System.currentTimeMillis()
-                )
-            )
+    suspend fun attachPhoto(context: Context, uri: Uri): Boolean {
+        val path = copyImageToInternal(context, uri) ?: return false
+        return try {
+            val id = ensureEntry()
+            diaryRepository.addPhoto(Photo(entryId = id, filePath = path, createdAt = System.currentTimeMillis()))
+            true
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            File(path).delete()
+            false
         }
     }
 
@@ -181,16 +184,14 @@ class CreateEditViewModel @Inject constructor(
     suspend fun copyImageToInternal(context: Context, uri: Uri): String? {
         return withContext(Dispatchers.IO) {
             try {
-                val inputStream = context.contentResolver.openInputStream(uri) ?: return@withContext null
                 val photosDir = File(context.filesDir, "photos")
                 if (!photosDir.exists()) photosDir.mkdirs()
 
                 val fileName = "photo_${System.currentTimeMillis()}.jpg"
                 val destinationFile = File(photosDir, fileName)
 
-                FileOutputStream(destinationFile).use { outputStream ->
-                    inputStream.copyTo(outputStream)
-                }
+                context.contentResolver.openInputStream(uri)?.use { files.write(destinationFile, it) }
+                    ?: return@withContext null
                 destinationFile.absolutePath
             } catch (e: Exception) {
                 null
@@ -198,44 +199,50 @@ class CreateEditViewModel @Inject constructor(
         }
     }
 
-    fun saveEntry(autoSave: Boolean = false) {
-        // Double-tap guard: while a save is in flight, ignore further taps (the UI also
-        // disables the Save button). Without this, two taps could create two entries.
+    private val saveMutex = Mutex()
+
+    suspend fun ensureEntry(): Long = saveMutex.withLock {
+        state.value.entryId ?: persist()
+    }
+
+    private suspend fun persist(): Long {
+        val currentState = _state.value
+        val now = System.currentTimeMillis()
+        val createdAt = if (currentState.entryId != null && currentState.entryId != -1L) {
+            currentState.originalCreatedAt ?: now
+        } else {
+            now
+        }
+        val entry = DiaryEntry(
+            id = currentState.entryId ?: 0L,
+            title = currentState.title,
+            body = currentState.body,
+            mood = currentState.selectedMood,
+            tags = currentState.tags,
+            createdAt = createdAt,
+            updatedAt = now,
+            deletedAt = null
+        )
+        if (currentState.entryId != null && currentState.entryId != -1L) {
+            diaryRepository.updateEntry(entry)
+        } else {
+            val newEntryId = diaryRepository.createEntry(entry)
+            _state.update { it.copy(entryId = newEntryId, originalCreatedAt = createdAt) }
+            autoSaveJob?.cancel()
+            draftManager.clearDraft()
+        }
+        return requireNotNull(state.value.entryId)
+    }
+
+    fun saveEntry() {
         if (_state.value.isSaving) return
         _state.update { it.copy(isSaving = true) }
         viewModelScope.launch {
-            val currentState = _state.value
-            val now = System.currentTimeMillis()
-            val createdAt = if (currentState.entryId != null && currentState.entryId != -1L) {
-                currentState.originalCreatedAt ?: now
-            } else {
-                now
-            }
-
-            val entry = DiaryEntry(
-                id = currentState.entryId ?: 0L,
-                title = currentState.title,
-                body = currentState.body,
-                mood = currentState.selectedMood,
-                tags = currentState.tags,
-                createdAt = createdAt,
-                updatedAt = now,
-                deletedAt = null
-            )
-
-            if (currentState.entryId != null && currentState.entryId != -1L) {
-                diaryRepository.updateEntry(entry)
-            } else {
-                val newEntryId = diaryRepository.createEntry(entry)
-                _state.update { it.copy(entryId = newEntryId, originalCreatedAt = createdAt) }
-            }
-
-            if (!autoSave) {
+            try {
+                saveMutex.withLock { persist() }
                 autoSaveJob?.cancel()
-                draftManager.clearDraft()
-                _state.update { it.copy(isSaving = false) }
                 _eventFlow.emit(CreateEditEvent.Saved)
-            } else {
+            } finally {
                 _state.update { it.copy(isSaving = false) }
             }
         }
