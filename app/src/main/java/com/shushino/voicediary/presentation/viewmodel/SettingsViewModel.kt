@@ -153,10 +153,11 @@ class SettingsViewModel @Inject constructor(
             try {
                 backupManager.importBackup(uri, password)
                     .onSuccess {
-                        _exportStatus.emit("Import successful ✓")
+                        _exportStatus.emit(it)
                     }
                     .onFailure { e ->
-                        _exportStatus.emit("Import failed. Check the password and backup file.")
+                        _exportStatus.emit(if (e is com.shushino.voicediary.data.manager.RestoreLimitException)
+                            e.message.orEmpty() else "Import failed. Check the password, backup and free storage.")
                     }
             } finally {
                 _isBackupBusy.value = false

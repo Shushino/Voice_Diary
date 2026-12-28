@@ -41,6 +41,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun CreateEditScreen(
     onNavigateBack: () -> Unit,
+    locked: Boolean,
     viewModel: CreateEditViewModel = hiltViewModel(),
     audioImportManager: AudioImportManager
 ) {
@@ -49,39 +50,48 @@ fun CreateEditScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val recorder = hiltViewModel<com.shushino.voicediary.presentation.viewmodel.RecordingViewModel>()
+    val recording by recorder.state.collectAsState()
     var showRecordingSheet by remember { mutableStateOf(false) }
-
+    var confirming by remember { mutableStateOf(false) }
+    var pendingPhoto by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<android.net.Uri?>(null) }
+    var pendingAudio by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<android.net.Uri?>(null) }
     val imageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) scope.launch {
-            if (!viewModel.attachPhoto(context, uri)) snackbarHostState.showSnackbar("Couldn't add image.")
-        }
-    }
-
+    ) { pendingPhoto = it }
     val audioLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
-    ) {
-        it?.let { uri ->
-            scope.launch {
-                val entryId = viewModel.ensureEntry()
-                audioImportManager.validateAndCopyAudioFile(uri).onSuccess { (filePath, duration) ->
-                    viewModel.addVoiceNote(
-                        VoiceNote(
-                            entryId = entryId,
-                            filePath = filePath,
-                            durationMs = duration,
-                            label = null,
-                            transcript = null,
-                            createdAt = System.currentTimeMillis(),
-                            deletedAt = null
-                        )
-                    )
-                    snackbarHostState.showSnackbar("Audio file added.")
-                }.onFailure { error ->
-                    snackbarHostState.showSnackbar(error.message ?: "Failed to add audio file.")
-                }
-            }
+    ) { pendingAudio = it }
+
+    if (locked) return
+    val importing = pendingPhoto != null || pendingAudio != null
+    LaunchedEffect(pendingPhoto, pendingAudio, state.isLoading) {
+        if (state.isLoading) return@LaunchedEffect
+        pendingPhoto?.let { uri ->
+            val added = viewModel.attachPhoto(context, uri)
+            pendingPhoto = null
+            if (!added) scope.launch { snackbarHostState.showSnackbar("Couldn't add image.") }
+        }
+        pendingAudio?.let { uri ->
+            val result = audioImportManager.validateAndCopyAudioFile(uri)
+            val message = result.fold(
+                onSuccess = { (path, duration) ->
+                    try {
+                        viewModel.attachVoiceNote(VoiceNote(
+                            entryId = 0, filePath = path, durationMs = duration, label = null,
+                            transcript = null, createdAt = System.currentTimeMillis(), deletedAt = null
+                        ))
+                        "Audio file added."
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        java.io.File(path).delete()
+                        "Could not save audio."
+                    }
+                },
+                onFailure = { it.message ?: "Failed to add audio file." }
+            )
+            pendingAudio = null
+            scope.launch { snackbarHostState.showSnackbar(message) }
         }
     }
 
@@ -102,11 +112,29 @@ fun CreateEditScreen(
         }
     }
 
-    // On a new entry, Back discards the draft (the banner above promises this); on an
-    // existing entry there is no draft, so Back just leaves.
-    BackHandler(enabled = state.entryId == null || state.entryId == -1L) {
-        viewModel.discardDraft()
-        onNavigateBack()
+    val back = {
+        if (!state.isSaving && !importing) {
+            if (viewModel.hasChanges()) confirming = true else onNavigateBack()
+        }
+    }
+    BackHandler { back() }
+    if (confirming) AlertDialog(
+        onDismissRequest = { confirming = false },
+        title = { Text("Discard unsaved changes?") },
+        text = { Text("Already saved attachments will remain.") },
+        confirmButton = { TextButton(onClick = { confirming = false; viewModel.discardDraft() }) { Text("Discard") } },
+        dismissButton = { TextButton(onClick = { confirming = false }) { Text("Keep editing") } }
+    )
+    state.error?.let { message ->
+        AlertDialog(onDismissRequest = viewModel::dismissError, text = { Text(message) },
+            confirmButton = { TextButton(onClick = {
+                viewModel.dismissError()
+                if (state.isLoading) onNavigateBack()
+            }) { Text("OK") } })
+    }
+    if (state.isLoading || state.isSaving || importing) {
+        CircularProgressIndicator()
+        return
     }
 
     Scaffold(
@@ -114,10 +142,7 @@ fun CreateEditScreen(
             TopAppBar(
                 title = { Text(if (state.entryId == null) "New Entry" else "Edit Entry") },
                 navigationIcon = {
-                    IconButton(onClick = {
-                        if (state.entryId == null) viewModel.discardDraft()
-                        onNavigateBack()
-                    }) {
+                    IconButton(onClick = back) {
                         Icon(Icons.Default.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -136,10 +161,7 @@ fun CreateEditScreen(
             ) {
                 FloatingActionButton(
                     onClick = {
-                        scope.launch {
-                            viewModel.ensureEntry()
-                            showRecordingSheet = true
-                        }
+                        showRecordingSheet = true
                     },
                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer
@@ -167,18 +189,14 @@ fun CreateEditScreen(
                 .padding(16.dp)
                 .verticalScroll(rememberScrollState())
         ) {
-            if (showRecordingSheet) {
-                state.entryId?.let { id ->
-                    RecordingBottomSheet(
-                        entryId = id,
-                        onDismiss = { showRecordingSheet = false },
-                        onSaved = {
-                            scope.launch {
-                                snackbarHostState.showSnackbar("Recording saved.")
-                            }
-                        }
-                    )
-                }
+            if (showRecordingSheet || recording.isRecording || recording.retry ||
+                recording.isSaving || recording.isFinished || recording.failed) {
+                RecordingBottomSheet(
+                    attach = viewModel::attachVoiceNote,
+                    viewModel = recorder,
+                    onDismiss = { showRecordingSheet = false },
+                    onSaved = { scope.launch { snackbarHostState.showSnackbar("Recording saved.") } }
+                )
             }
 
             OutlinedTextField(

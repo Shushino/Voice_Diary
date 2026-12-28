@@ -28,7 +28,7 @@ class SpeechTranscriptManager @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var currentJob: Job? = null
 
-    fun transcribeFile(filePath: String, onSuccess: (String) -> Unit, onError: (String) -> Unit) {
+    fun transcribeFile(filePath: String, durationMs: Long, onSuccess: (String) -> Unit, onError: (String) -> Unit) {
         if (currentJob?.isActive == true) {
             onError("Finish the current transcription first.")
             return
@@ -39,7 +39,7 @@ class SpeechTranscriptManager @Inject constructor(
                     onError("On-device transcription requires Android 13 and an installed speech model.")
                     return@launch
                 }
-                val result = withTimeout(12 * 60_000L) { recognize(filePath) }
+                val result = withTimeout(maxOf(12 * 60_000L, durationMs.coerceAtMost(Long.MAX_VALUE - 120_000L) + 120_000L)) { recognize(filePath) }
                 check(result.isNotBlank()) { "No speech detected." }
                 onSuccess(result)
             } catch (e: TimeoutCancellationException) {
@@ -68,6 +68,12 @@ class SpeechTranscriptManager @Inject constructor(
                 onEndOfSegmentedSession()
             }
             override fun onError(error: Int) {
+                if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                    partialTranscript(phrases)?.let {
+                        result.complete(it)
+                        return
+                    }
+                }
                 result.completeExceptionally(IllegalStateException(
                     when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
@@ -210,3 +216,6 @@ class SpeechTranscriptManager @Inject constructor(
         currentJob = null
     }
 }
+
+internal fun partialTranscript(phrases: List<String>): String? =
+    phrases.joinToString(" ").trim().takeIf { it.isNotEmpty() }?.let { "[Partial transcript] $it" }

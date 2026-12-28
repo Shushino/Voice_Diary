@@ -36,7 +36,8 @@ class PrivateFiles internal constructor(key: () -> ByteArray) {
 
     // The format marker lives outside the stream. A sliced channel exposes just the
     // ciphertext to Tink, including for Media3 range reads.
-    fun write(file: File, input: InputStream, limit: Long = Long.MAX_VALUE, closeBeforeMove: Boolean = false) {
+    fun write(file: File, input: InputStream, limit: Long = Long.MAX_VALUE, closeBeforeMove: Boolean = false): Long {
+        var total = 0L
         file.parentFile!!.mkdirs()
         val tmp = File.createTempFile(".sealed", ".tmp", file.parentFile)
         try {
@@ -44,7 +45,6 @@ class PrivateFiles internal constructor(key: () -> ByteArray) {
                 out.write(magic)
                 cipher.newEncryptingStream(out, file.binding()).use { encrypted ->
                     val buffer = ByteArray(65536)
-                    var total = 0L
                     while (true) {
                         val n = input.read(buffer)
                         if (n < 0) break
@@ -56,13 +56,13 @@ class PrivateFiles internal constructor(key: () -> ByteArray) {
             }
             if (closeBeforeMove) input.close()
             Files.move(tmp.toPath(), file.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            return total
         } finally {
             tmp.delete()
         }
     }
 
-    @Synchronized
-    fun upgrade(file: File) {
+    fun upgrade(file: File): Unit = synchronized(PrivateFiles::class.java) {
         file.inputStream().use { input ->
             val header = ByteArray(magic.size)
             if (input.read(header) == header.size && magic.contentEquals(header)) return

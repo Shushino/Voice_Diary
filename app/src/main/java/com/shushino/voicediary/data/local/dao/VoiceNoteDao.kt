@@ -6,6 +6,9 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface VoiceNoteDao {
+    @Query("SELECT filePath FROM voice_notes")
+    suspend fun allPaths(): List<String>
+
     @Query("SELECT * FROM voice_notes WHERE entryId = :entryId AND isDeleted = 0 ORDER BY createdAt DESC")
     fun getForEntry(entryId: Long): Flow<List<VoiceNoteEntity>>
 

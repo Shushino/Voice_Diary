@@ -27,7 +27,7 @@ import kotlin.concurrent.thread
 class AudioRecorderManager @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
-    private var session: Capture? = null
+    @Volatile private var session: Capture? = null
     @Volatile private var gain = VoiceGain.multiplier(VoiceGain.DEFAULT_DB)
 
     fun setGain(db: Int) { gain = VoiceGain.multiplier(db) }
@@ -67,12 +67,11 @@ class AudioRecorderManager @Inject constructor(
     fun pauseRecording() { session?.pause() }
     fun resumeRecording() { session?.resume() }
     fun getAmplitude(): Int = session?.peak?.getAndSet(0) ?: 0
-    fun hasFailed(): Boolean = session?.failed == true
+    fun hasFailed(): Boolean = session?.let { it.failed || it.interrupted } == true
 
     fun stopRecording(): Boolean {
         val current = session ?: return false
-        session = null
-        return current.finish()
+        return current.finish().also { session = null }
     }
 
     private inner class Capture(private val mic: AudioRecord, output: FileDescriptor) {
@@ -82,6 +81,8 @@ class AudioRecorderManager @Inject constructor(
         val peak = AtomicInteger()
         @Volatile private var stopping = false
         @Volatile private var paused = false
+        @Volatile var interrupted = false
+            private set
         @Volatile var failed = false
             private set
         private var samplesWritten = 0L
@@ -134,7 +135,7 @@ class AudioRecorderManager @Inject constructor(
 
         fun finish(): Boolean {
             stopping = true
-            worker.join(2000)
+            worker.join()
             return !worker.isAlive && !failed && samplesWritten > 0L && track >= 0
         }
 
@@ -146,7 +147,10 @@ class AudioRecorderManager @Inject constructor(
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 while (!stopping) {
                     val count = read()
-                    check(count >= 0) { "Microphone read failed ($count)" }
+                    if (count < 0) {
+                        interrupted = true
+                        break
+                    }
                     if (count == 0) {
                         Thread.sleep(if (paused) 20L else 5L)
                         continue
@@ -156,10 +160,12 @@ class AudioRecorderManager @Inject constructor(
                     queue(count)
                     drain(false)
                 }
-                if (!paused) mic.stop()
+                if (!paused) runCatching { mic.stop() }
                 queue(0)
                 drain(true)
-                if (track >= 0) muxer.stop()
+                if (track >= 0) {
+                    muxer.stop()
+                }
             } catch (e: Exception) {
                 failed = true
                 Log.e("VoiceDiary", "Audio capture failed", e)

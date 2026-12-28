@@ -31,13 +31,28 @@ class DiaryApplication : Application(), Configuration.Provider {
 
     @Inject lateinit var drafts: com.shushino.voicediary.data.manager.DraftManager
 
+    @Inject lateinit var storage: com.shushino.voicediary.data.manager.PrivateFiles
+    @Inject lateinit var database: dagger.Lazy<com.shushino.voicediary.data.local.database.DiaryDatabase>
+
     override fun onCreate() {
         super.onCreate()
         notificationHelper.createChannels()
         reconcileReminders()
+        val started = System.currentTimeMillis()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             runCatching { drafts.migrate() }.onFailure { android.util.Log.w("VoiceDiary", "Draft upgrade deferred") }
-            val storage = com.shushino.voicediary.data.manager.PrivateFiles(this@DiaryApplication)
+            // Only reconcile pre-launch files. Snapshot candidates before reading Room so
+            // a concurrent import cannot introduce a new path into this sweep.
+            runCatching {
+                val candidates = listOf("photos", "voicenotes").flatMap {
+                    filesDir.resolve(it).listFiles().orEmpty().filter { file ->
+                        file.isFile && file.lastModified() in 1 until started
+                    }
+                }
+                val db = database.get()
+                val referenced = db.photoDao().allPaths().toSet() + db.voiceNoteDao().allPaths()
+                reconcileMedia(candidates, referenced)
+            }.onFailure { android.util.Log.w("VoiceDiary", "Media cleanup deferred") }
             for (folder in listOf("photos", "voicenotes")) {
                 filesDir.resolve(folder).listFiles()?.forEach { file ->
                     if (file.isFile && !file.name.startsWith(".")) {
@@ -75,4 +90,12 @@ class DiaryApplication : Application(), Configuration.Provider {
         get() = Configuration.Builder()
             .setWorkerFactory(workerFactory)
             .build()
+}
+
+// The directory entry is the durable record of pending cleanup. Never touch
+// unrelated files or media still referenced by a deleted note or trashed entry.
+internal fun reconcileMedia(candidates: List<java.io.File>, referenced: Set<String>) {
+    val managed = Regex("""(?:(?:audio|photo)_[a-fA-F0-9-]{36}_.+|(?:photo|rec|import)_[0-9]{13}\..+|\.sealed.*\.tmp)""")
+    candidates.filter { it.absolutePath !in referenced && managed.matches(it.name) }
+        .forEach { it.delete() }
 }

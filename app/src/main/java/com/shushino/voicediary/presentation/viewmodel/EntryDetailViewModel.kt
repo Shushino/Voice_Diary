@@ -85,6 +85,7 @@ class EntryDetailViewModel @Inject constructor(
         _transcribingVoiceNotes.update { it + voiceNote.id }
         speechTranscriptManager.transcribeFile(
             filePath = voiceNote.filePath,
+            durationMs = voiceNote.durationMs,
             onSuccess = { transcript ->
                 viewModelScope.launch {
                     voiceNoteDao.updateTranscript(voiceNote.id, transcript)

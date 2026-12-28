@@ -5,11 +5,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.compose.setContent
 import android.view.WindowManager
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -52,11 +48,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        try {
-            lifecycle.addObserver(AppLifecycleObserver(lockManager))
-        } catch (e: Exception) {
-            Log.e("MainActivity", "Crash during AppLifecycleObserver registration", e)
-        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        lifecycle.addObserver(AppLifecycleObserver(lockManager))
 
         setContent {
             val themeMode by settingsDataStore.themeMode.collectAsState(initial = com.shushino.voicediary.data.ThemeMode.SYSTEM)
@@ -65,7 +58,14 @@ class MainActivity : AppCompatActivity() {
 
             VoiceDiaryTheme(themeMode = themeMode, fontSize = fontSize, colorPalette = colorPalette) {
                 val navController = rememberNavController()
-                var startDestination by remember { mutableStateOf("loading") }
+                val pin by lockManager.isPinSetFlow.collectAsStateWithLifecycle(initialValue = null)
+                val unlocked by lockManager.isUnlocked.collectAsStateWithLifecycle()
+                val blocked = androidx.compose.runtime.rememberUpdatedState(pin != false && !unlocked)
+                DisposableEffect(pin) {
+                    if (pin == false) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    else window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    onDispose { }
+                }
 
                 // A fast second back-tap during the 300ms screen transition used to pop
                 // one destination too many, leaving an empty back stack = blank white
@@ -78,42 +78,24 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                LaunchedEffect(Unit) {
-                    try {
-                        startDestination = if (lockManager.isPinSet()) "lock" else "home"
-                    } catch (e: Exception) {
-                        Log.e("MainActivity", "Crash in LaunchedEffect", e)
-                        startDestination = "lock"
-                    }
-                }
-
-                if (startDestination != "loading") {
+                androidx.compose.foundation.layout.Box {
                     NavHost(
                         navController = navController,
-                        startDestination = startDestination,
+                        startDestination = "home",
                         enterTransition = { fadeIn(animationSpec = tween(300)) },
                         exitTransition = { fadeOut(animationSpec = tween(300)) },
                         popEnterTransition = { fadeIn(animationSpec = tween(300)) },
                         popExitTransition = { fadeOut(animationSpec = tween(300)) }
                     ) {
-                        composable("lock") {
-                            LockScreen(
-                                onUnlockSuccess = {
-                                    navController.navigate("home") {
-                                        popUpTo("lock") { inclusive = true }
-                                    }
-                                }
-                            )
-                        }
                         composable("home") {
-                            HomeScreen(
+                            if (!blocked.value) HomeScreen(
                                 onNavigateToCreate = { navController.navigate("create") },
                                 onNavigateToDetail = { entryId -> navController.navigate("detail/$entryId") },
                                 onNavigateToSettings = { navController.navigate("settings") }
                             )
                         }
                         composable("settings") {
-                            SettingsScreen(
+                            if (!blocked.value) SettingsScreen(
                                 onNavigateBack = popBackStackSafely,
                                 onNavigateToTrash = { navController.navigate("trash") },
                                 onNavigateToChangePin = { navController.navigate("setup_pin") },
@@ -121,7 +103,7 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                         composable("trash") {
-                            TrashScreen(
+                            if (!blocked.value) TrashScreen(
                                 onNavigateBack = popBackStackSafely
                             )
                         }
@@ -134,7 +116,7 @@ class MainActivity : AppCompatActivity() {
                                 }
                             )
                         ) {
-                            SetupPinScreen(
+                            if (!blocked.value) SetupPinScreen(
                                 onSetupSuccess = popBackStackSafely
                             )
                         }
@@ -145,7 +127,10 @@ class MainActivity : AppCompatActivity() {
                                 defaultValue = -1L
                             })
                         ) {
+                            // Keep picker registrations stable across relock. The editor
+                            // returns before composing any content while locked.
                             CreateEditScreen(
+                                locked = blocked.value,
                                 onNavigateBack = popBackStackSafely,
                                 audioImportManager = audioImportManager
                             )
@@ -154,43 +139,16 @@ class MainActivity : AppCompatActivity() {
                             route = "detail/{entryId}",
                             arguments = listOf(navArgument("entryId") { type = NavType.LongType })
                         ) {
-                            EntryDetailScreen(
+                            if (!blocked.value) EntryDetailScreen(
                                 onNavigateBack = popBackStackSafely,
                                 onNavigateToEdit = { entryId -> navController.navigate("create?entryId=$entryId") }
                             )
                         }
                     }
 
-                    val isUnlocked by lockManager.isUnlocked.collectAsStateWithLifecycle()
-                    val isPinSet by lockManager.isPinSetFlow.collectAsStateWithLifecycle(initialValue = false)
-
-                    // Hide diary content from screenshots & the recents/app-switcher preview
-                    // whenever a PIN is set. It must stay on while unlocked too: Android takes
-                    // the recents thumbnail as the app leaves the screen, i.e. BEFORE the app
-                    // has re-locked itself.
-                    DisposableEffect(isUnlocked, isPinSet) {
-                        val secure = isPinSet
-                        if (secure) {
-                            window.setFlags(
-                                WindowManager.LayoutParams.FLAG_SECURE,
-                                WindowManager.LayoutParams.FLAG_SECURE
-                            )
-                        } else {
-                            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                        }
-                        onDispose { }
-                    }
-
-                    LaunchedEffect(isUnlocked) {
-                        if (!isUnlocked) {
-                            val currentRoute = navController.currentBackStackEntry?.destination?.route
-                            if (currentRoute != null && currentRoute != "lock") {
-                                val destination = if (lockManager.isPinSet()) "lock" else "home"
-                                navController.navigate(destination) {
-                                    popUpTo(0) { inclusive = true }
-                                }
-                            }
-                        }
+                    if (blocked.value && pin == true) {
+                        androidx.activity.compose.BackHandler { moveTaskToBack(true) }
+                        LockScreen()
                     }
                 }
             }
@@ -201,18 +159,16 @@ class MainActivity : AppCompatActivity() {
 class AppLifecycleObserver(
     private val lockManager: LockManager
 ) : DefaultLifecycleObserver {
-    private var lastBackgroundTime: Long = 0L
-    private val BACKGROUND_THRESHOLD = 30 * 1000L // 30 seconds
-
     override fun onStop(owner: LifecycleOwner) {
-        super.onStop(owner)
-        lastBackgroundTime = System.currentTimeMillis()
+        if ((owner as? android.app.Activity)?.isChangingConfigurations != true) {
+            lockManager.backgroundAt = android.os.SystemClock.elapsedRealtime()
+        }
     }
 
     override fun onStart(owner: LifecycleOwner) {
-        super.onStart(owner)
-        if (System.currentTimeMillis() - lastBackgroundTime > BACKGROUND_THRESHOLD) {
-            // In a real app, you\'d trigger lock screen here, for now, we just reset unlocked state
+        val previous = lockManager.backgroundAt
+        lockManager.backgroundAt = null
+        if (previous != null && android.os.SystemClock.elapsedRealtime() - previous >= 30_000L) {
             lockManager.setUnlocked(false)
         }
     }

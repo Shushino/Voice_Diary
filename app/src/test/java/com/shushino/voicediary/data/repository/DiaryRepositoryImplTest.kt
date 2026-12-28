@@ -162,4 +162,12 @@ class DiaryRepositoryImplTest {
         assertFalse(existing.exists())
         assertTrue(!missing.exists())
     }
+
+    @Test fun failedDeletionPreservesPhoto() = runBlocking {
+        val image = tempFolder.newFile()
+        coEvery { photoDao.getById(4) } returns PhotoEntity(4, 1, image.path, 5)
+        coEvery { photoDao.delete(4) } throws IllegalStateException("busy")
+        assertTrue(runCatching { repository.deletePhoto(4) }.isFailure)
+        assertTrue(image.exists())
+    }
 }

@@ -47,25 +47,34 @@ class DraftManager @Inject constructor(
         }
     }
 
-    val draftFlow: Flow<EntryDraft?> = context.draftDataStore.data.map { preferences ->
-        preferences[Keys.DRAFT]?.let { json ->
-            // A corrupt/unreadable draft should surface as "no draft", not crash the flow.
-            val text = if (json.startsWith("sealed:")) {
-                files.openDraft(java.util.Base64.getDecoder().decode(json.removePrefix("sealed:"))).decodeToString()
-            } else json
-            runCatching { gson.fromJson(text, EntryDraft::class.java) }.getOrNull()
+    private fun key(id: Long?) = if (id == null) Keys.DRAFT else stringPreferencesKey("entry_draft_$id")
+
+    fun draftFlow(id: Long?): Flow<EntryDraft?> = context.draftDataStore.data.map { preferences ->
+        preferences[key(id)]?.let { decodeDraft(it, files) }
+    }
+
+    suspend fun saveDraft(draft: EntryDraft, id: Long?) {
+        context.draftDataStore.edit { preferences ->
+            preferences[key(id)] = encode(gson.toJson(draft))
         }
     }
 
-    suspend fun saveDraft(draft: EntryDraft) {
+    suspend fun clearDraft(id: Long?) {
         context.draftDataStore.edit { preferences ->
-            preferences[Keys.DRAFT] = encode(gson.toJson(draft))
+            preferences.remove(key(id))
         }
     }
+}
 
-    suspend fun clearDraft() {
-        context.draftDataStore.edit { preferences ->
-            preferences.remove(Keys.DRAFT)
-        }
-    }
+internal fun decodeDraft(raw: String, files: PrivateFiles): EntryDraft {
+    val text = if (raw.startsWith("sealed:")) {
+        files.openDraft(java.util.Base64.getDecoder().decode(raw.removePrefix("sealed:"))).decodeToString()
+    } else raw
+    val draft = requireNotNull(Gson().fromJson(text, EntryDraft::class.java))
+    // Gson can populate non-null Kotlin properties with null.
+    requireNotNull(draft.title)
+    requireNotNull(draft.body)
+    requireNotNull(draft.mood)
+    requireNotNull(draft.tags).forEach { requireNotNull(it) }
+    return draft
 }

@@ -16,6 +16,7 @@ import com.shushino.voicediary.domain.model.VoiceNote
 import com.shushino.voicediary.domain.repository.DiaryRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -50,12 +51,26 @@ class BackupManager @Inject constructor(
 
     private val gson = Gson()
 
+    private suspend fun checkExport(entries: List<DiaryEntry>, audio: Boolean, images: Boolean) {
+        val missing = mutableListOf<String>()
+        for (entry in entries) {
+            if (audio) diaryRepository.getVoiceNotesForEntry(entry.id).first().forEach {
+                if (!File(it.filePath).isFile) missing.add("entry #${entry.id} audio #${it.id}")
+            }
+            if (images) diaryRepository.getPhotosForEntry(entry.id).first().forEach {
+                if (!File(it.filePath).isFile) missing.add("entry #${entry.id} photo #${it.id}")
+            }
+        }
+        if (missing.isNotEmpty()) error("Missing ${missing.joinToString(limit = 4)}. Repair or deselect affected media types for a partial backup.")
+    }
+
     suspend fun exportAllEntries(
         destination: Uri, password: String, includeAudio: Boolean, includeImages: Boolean
     ): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
             val entries = diaryRepository.getAllActiveEntriesSync()
             if (entries.isEmpty()) throw NoEntriesToExportException()
+            checkExport(entries, includeAudio, includeImages)
             val output = context.contentResolver.openOutputStream(destination, "wt")
                 ?: error("Cannot write to destination")
             output.use {
@@ -65,7 +80,7 @@ class BackupManager @Inject constructor(
         }
     }
 
-    suspend fun importBackup(uri: Uri, password: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun importBackup(uri: Uri, password: String): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val input = context.contentResolver.openInputStream(uri) ?: error("Cannot open file")
             input.use { importFromStream(BackupEnvelope.decrypt(it, password)) }
@@ -75,8 +90,14 @@ class BackupManager @Inject constructor(
     // Stage encrypted media before touching Room. Even the trailing authenticated
     // segments must be consumed, since ZipInputStream stops at the central directory.
     internal suspend fun importFromStream(
-        inputStream: InputStream, filesRoot: File = context.filesDir
+        inputStream: InputStream, filesRoot: File = context.filesDir,
+        fileLimit: Long = 256L * 1024 * 1024,
+        totalLimit: Long = 8L * 1024 * 1024 * 1024
     ) = withContext(Dispatchers.IO) {
+        var remaining = totalLimit
+        var committed = false
+        var skipped = 0
+        var conflicts = 0
         val staged = mutableMapOf<String, File>()
         val unused = mutableListOf<File>()
         try {
@@ -107,59 +128,118 @@ class BackupManager @Inject constructor(
                     val dir = File(filesRoot, if (audio) "voicenotes" else "photos")
                     val dest = File(dir, buildImportedFileName(if (audio) "audio" else "photo", name.substringAfter('_')))
                     staged[name] = dest
-                    files.write(dest, zip)
+                    val available = filesRoot.usableSpace - 64L * 1024 * 1024
+                    val budget = minOf(fileLimit, remaining, available)
+                    if (budget <= 0) throw RestoreLimitException()
+                    try {
+                        remaining -= files.write(dest, zip, limit = budget)
+                    } catch (e: IllegalArgumentException) {
+                        if (e.message == "File too large") throw RestoreLimitException()
+                        throw e
+                    }
                 }
                 require(expected.isEmpty()) { "Backup is missing attachments" }
                 while (inputStream.read(buffer) >= 0) Unit
                 items
             }
 
-            transaction.run {
-                val existing = diaryRepository.getAllEntriesSync().associateBy {
-                    entryKey(it.createdAt, it.title, it.body)
-                }
-                for (item in entries) {
-                    val old = existing[entryKey(item.createdAt, item.title, item.body)]
-                    val id = old?.id ?: diaryRepository.createEntry(DiaryEntry(
-                        title = item.title, body = item.body, mood = Mood.valueOf(item.mood),
-                        tags = item.tags, createdAt = item.createdAt, updatedAt = item.updatedAt, deletedAt = null
-                    ))
-                    // Match by content because restored file names change. Treat duplicate
-                    // clips as a multiset to preserve intentionally repeated attachments.
-                    val audio = if (old != null && item.voiceNotes.isNotEmpty())
-                        fingerprints(diaryRepository.getVoiceNotesForEntry(id).first().map { it.filePath })
-                    else mutableListOf()
-                    val photos = if (old != null && item.photos.isNotEmpty())
-                        fingerprints(diaryRepository.getPhotosForEntry(id).first().map { it.filePath })
-                    else mutableListOf()
-                    for (note in item.voiceNotes) {
-                        val dest = staged.getValue("audio/${item.id}_${note.originalFilename}")
-                        if (audio.isNotEmpty() && audio.remove(fingerprint(dest))) unused.add(dest)
-                        else diaryRepository.addVoiceNote(VoiceNote(
-                            entryId = id, filePath = dest.absolutePath, durationMs = note.durationMs,
-                            label = note.label, transcript = note.transcript,
-                            createdAt = note.createdAt.takeIf { it > 0 } ?: System.currentTimeMillis(), deletedAt = null
+            val snapshot = diaryRepository.getAllEntriesSync()
+            val matches = snapshot.groupBy { entryKey(it.createdAt, it.title, it.body) }
+            val notes = mutableMapOf<Long, List<VoiceNote>>()
+            val pictures = mutableMapOf<Long, List<Photo>>()
+            val hashes = mutableMapOf<String, String>()
+            val targets = mutableSetOf<Long>()
+            for (item in entries) {
+                val candidates = matches[entryKey(item.createdAt, item.title, item.body)].orEmpty()
+                val old = candidates.filterNot { it.isDeleted }.singleOrNull() ?: continue
+                require(targets.add(old.id)) { "Ambiguous backup entries" }
+                if (item.voiceNotes.isNotEmpty()) notes[old.id] = diaryRepository.getVoiceNotesForEntry(old.id).first()
+                if (item.photos.isNotEmpty()) pictures[old.id] = diaryRepository.getPhotosForEntry(old.id).first()
+            }
+            // Decryption and hashing must finish outside Room's write transaction.
+            val paths = notes.values.flatten().map { it.filePath } + pictures.values.flatten().map { it.filePath }
+            for (path in paths) if (File(path).isFile) hashes[path] = fingerprint(File(path))
+            if (targets.isNotEmpty()) staged.values.forEach { hashes[it.absolutePath] = fingerprint(it) }
+
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            withContext(kotlinx.coroutines.NonCancellable) {
+                transaction.run {
+                    check(diaryRepository.getAllEntriesSync().associateBy { it.id } == snapshot.associateBy { it.id })
+                    for ((id, rows) in notes) check(diaryRepository.getVoiceNotesForEntry(id).first() == rows)
+                    for ((id, rows) in pictures) check(diaryRepository.getPhotosForEntry(id).first() == rows)
+                    check(paths.all { File(it).isFile == hashes.containsKey(it) })
+                    for (item in entries) {
+                        val candidates = matches[entryKey(item.createdAt, item.title, item.body)].orEmpty()
+                        val old = candidates.filterNot { it.isDeleted }.singleOrNull()
+                        if (old == null && candidates.isNotEmpty()) {
+                            skipped++
+                            item.voiceNotes.forEach { unused.add(staged.getValue("audio/${item.id}_${it.originalFilename}")) }
+                            item.photos.forEach { unused.add(staged.getValue("photos/${item.id}_${it.originalFilename}")) }
+                            continue
+                        }
+                        val id = old?.id ?: diaryRepository.createEntry(DiaryEntry(
+                            title = item.title, body = item.body, mood = Mood.valueOf(item.mood),
+                            tags = item.tags, createdAt = item.createdAt, updatedAt = item.updatedAt, deletedAt = null
                         ))
-                    }
-                    for (photo in item.photos) {
-                        val dest = staged.getValue("photos/${item.id}_${photo.originalFilename}")
-                        if (photos.isNotEmpty() && photos.remove(fingerprint(dest))) unused.add(dest)
-                        else diaryRepository.addPhoto(Photo(
-                            entryId = id, filePath = dest.absolutePath,
-                            createdAt = photo.createdAt.takeIf { it > 0 } ?: System.currentTimeMillis()
-                        ))
+                        // Match by content because restored file names change. Treat duplicate
+                        // clips as a multiset to preserve intentionally repeated attachments.
+                        val existingAudio = notes[id].orEmpty()
+                        val existingPhotos = pictures[id].orEmpty()
+                        val audio = existingAudio.mapNotNull { hashes[it.filePath] }.toMutableList()
+                        val photos = existingPhotos.mapNotNull { hashes[it.filePath] }.toMutableList()
+                        val lostAudio = existingAudio.filterNot { it.filePath in hashes }.toMutableList()
+                        val lostPhotos = existingPhotos.filterNot { it.filePath in hashes }.toMutableList()
+                        for (note in item.voiceNotes) {
+                            val dest = staged.getValue("audio/${item.id}_${note.originalFilename}")
+                            if (audio.isNotEmpty() && audio.remove(hashes.getValue(dest.absolutePath))) {
+                                unused.add(dest)
+                                continue
+                            }
+                            val repair = lostAudio.singleOrNull { File(it.filePath).name == note.originalFilename }
+                                ?: lostAudio.singleOrNull { note.createdAt > 0 && it.createdAt == note.createdAt &&
+                                    item.voiceNotes.count { incoming -> incoming.createdAt == note.createdAt } == 1 }
+                            if (repair != null) {
+                                lostAudio.remove(repair)
+                                diaryRepository.addVoiceNote(repair.copy(filePath = dest.absolutePath))
+                            } else diaryRepository.addVoiceNote(VoiceNote(
+                                entryId = id, filePath = dest.absolutePath, durationMs = note.durationMs,
+                                label = note.label, transcript = note.transcript,
+                                createdAt = note.createdAt.takeIf { it > 0 } ?: System.currentTimeMillis(), deletedAt = null
+                            ))
+                        }
+                        for (photo in item.photos) {
+                            val dest = staged.getValue("photos/${item.id}_${photo.originalFilename}")
+                            if (photos.isNotEmpty() && photos.remove(hashes.getValue(dest.absolutePath))) {
+                                unused.add(dest)
+                                continue
+                            }
+                            val repair = lostPhotos.singleOrNull { File(it.filePath).name == photo.originalFilename }
+                                ?: lostPhotos.singleOrNull { photo.createdAt > 0 && it.createdAt == photo.createdAt &&
+                                    item.photos.count { incoming -> incoming.createdAt == photo.createdAt } == 1 }
+                            if (repair != null) {
+                                lostPhotos.remove(repair)
+                                diaryRepository.addPhoto(repair.copy(filePath = dest.absolutePath))
+                            } else diaryRepository.addPhoto(Photo(
+                                entryId = id, filePath = dest.absolutePath,
+                                createdAt = photo.createdAt.takeIf { it > 0 } ?: System.currentTimeMillis()
+                            ))
+                        }
+                        conflicts += lostAudio.size + lostPhotos.size
                     }
                 }
+                committed = true
             }
         } catch (failure: Throwable) {
-            staged.values.forEach { it.delete() }
+            if (!committed) staged.values.forEach { it.delete() }
             throw failure
         }
         unused.forEach { it.delete() }
+        buildString {
+            append("Import complete.")
+            if (skipped > 0) append(" Skipped $skipped trashed or ambiguous entries.")
+            if (conflicts > 0) append(" $conflicts missing files could not be matched.")
+        }
     }
-
-    private fun fingerprints(paths: List<String>) =
-        paths.map { File(it) }.filter { it.isFile }.map { fingerprint(it) }.toMutableList()
 
     private fun fingerprint(file: File): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
@@ -272,3 +352,5 @@ class BackupManager @Inject constructor(
         return "${prefix}_${UUID.randomUUID()}_$safeName"
     }
 }
+
+class RestoreLimitException : java.io.IOException("Backup too large or insufficient free storage.")

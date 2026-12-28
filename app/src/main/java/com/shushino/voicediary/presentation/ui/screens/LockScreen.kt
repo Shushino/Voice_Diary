@@ -29,12 +29,10 @@ import androidx.fragment.app.FragmentActivity
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.shushino.voicediary.presentation.viewmodel.LockViewModel
 import kotlinx.coroutines.delay
-import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 @Composable
 fun LockScreen(
-    onUnlockSuccess: () -> Unit,
     viewModel: LockViewModel = hiltViewModel()
 ) {
     val state by viewModel.state.collectAsState()
@@ -47,12 +45,6 @@ fun LockScreen(
         label = ""
     )
 
-    LaunchedEffect(state.isUnlocked) {
-        if (state.isUnlocked) {
-            onUnlockSuccess()
-        }
-    }
-
     LaunchedEffect(state.errorMessage) {
         if (state.errorMessage != null) {
             shakeOffset = Offset(10f, 0f)
@@ -62,6 +54,7 @@ fun LockScreen(
             shakeOffset = Offset(10f, 0f)
             delay(50)
             shakeOffset = Offset.Zero
+            delay(1800)
             viewModel.resetPinInput() // Clear input and error after shake
         }
     }
@@ -69,7 +62,7 @@ fun LockScreen(
     val biometricPrompt = remember(context) {
         BiometricPrompt(
             context as FragmentActivity,
-            Executors.newSingleThreadExecutor(),
+            androidx.core.content.ContextCompat.getMainExecutor(context),
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     super.onAuthenticationSucceeded(result)

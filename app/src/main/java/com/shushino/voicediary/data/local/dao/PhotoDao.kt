@@ -6,6 +6,9 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface PhotoDao {
+    @Query("SELECT filePath FROM photos")
+    suspend fun allPaths(): List<String>
+
     @Query("SELECT * FROM photos WHERE entryId = :entryId ORDER BY createdAt DESC")
     fun getForEntry(entryId: Long): Flow<List<PhotoEntity>>
 

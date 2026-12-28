@@ -47,8 +47,10 @@ class SetupPinViewModel @Inject constructor(
                     delay(200)
                     when (_state.value.currentStep) {
                         SetupPinStep.VERIFY_CURRENT -> {
-                            val correct = lockManager.verifyPin(_state.value.pinInput)
+                            val waitSeconds = lockManager.setupWaitSeconds()
+                            val correct = waitSeconds == 0L && lockManager.verifyPin(_state.value.pinInput)
                             if (correct) {
+                                lockManager.resetSetupAttempts()
                                 if (removeMode) {
                                     lockManager.clearPin()
                                     _state.update { it.copy(finished = true, pinInput = "") }
@@ -56,7 +58,10 @@ class SetupPinViewModel @Inject constructor(
                                     _state.update { it.copy(currentStep = SetupPinStep.CHOOSE_PIN, pinInput = "") }
                                 }
                             } else {
-                                _state.update { it.copy(errorMessage = "Incorrect PIN. Try again.", pinInput = "") }
+                                if (waitSeconds == 0L) lockManager.recordSetupFailure()
+                                val remaining = lockManager.setupWaitSeconds()
+                                val message = if (remaining > 0) "Try again in $remaining seconds." else "Incorrect PIN. Try again."
+                                _state.update { it.copy(errorMessage = message, pinInput = "") }
                             }
                         }
                         SetupPinStep.CHOOSE_PIN -> {

@@ -62,7 +62,7 @@ fun VoiceNoteCard(
     val swipeToDismissState = rememberSwipeToDismissBoxState(confirmValueChange = {
         if (it == SwipeToDismissBoxValue.EndToStart) {
             showDeleteConfirmation = true
-            true
+            false
         } else {
             false
         }
@@ -72,7 +72,7 @@ fun VoiceNoteCard(
         AlertDialog(
             onDismissRequest = { showDeleteConfirmation = false },
             title = { Text("Delete voice note?") },
-            text = { Text("This action cannot be undone.") },
+            text = { Text("This hides the note. The audio stays on this device until you permanently delete the diary entry.") },
             confirmButton = {
                 TextButton(onClick = {
                     onDelete(voiceNote)
@@ -192,7 +192,8 @@ fun VoiceNoteCard(
                 // Seek bar
                 Slider(
                     value = currentPlaybackPosition.toFloat(),
-                    onValueChange = { audioPlayerManager.seekTo(it.toLong()) },
+                    enabled = currentPlayingFilePath == voiceNote.filePath && durationMs > 0,
+                    onValueChange = { audioPlayerManager.seekTo(voiceNote.filePath, it.toLong()) },
                     valueRange = 0f..currentPlaybackDuration.toFloat().coerceAtLeast(1f),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -206,7 +207,7 @@ fun VoiceNoteCard(
                     horizontalArrangement = Arrangement.SpaceAround
                 ) {
                     // Skip back 10s
-                    IconButton(onClick = { audioPlayerManager.seekTo(currentPlaybackPosition - 10000L) }) {
+                    IconButton(enabled = currentPlayingFilePath == voiceNote.filePath && durationMs > 0, onClick = { audioPlayerManager.seekTo(voiceNote.filePath, currentPlaybackPosition - 10000L) }) {
                         Icon(Icons.Default.Replay10, contentDescription = "Skip back 10 seconds")
                     }
 
@@ -233,7 +234,7 @@ fun VoiceNoteCard(
                     }
 
                     // Skip forward 10s
-                    IconButton(onClick = { audioPlayerManager.seekTo(currentPlaybackPosition + 10000L) }) {
+                    IconButton(enabled = currentPlayingFilePath == voiceNote.filePath && durationMs > 0, onClick = { audioPlayerManager.seekTo(voiceNote.filePath, currentPlaybackPosition + 10000L) }) {
                         Icon(Icons.Default.Forward10, contentDescription = "Skip forward 10 seconds")
                     }
                 }
@@ -285,7 +286,7 @@ fun VoiceNoteCard(
                                 file
                             )
                             val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                                type = "audio/mp4"
+                                type = context.contentResolver.getType(uri)?.takeIf { it.startsWith("audio/") } ?: "audio/*"
                                 putExtra(android.content.Intent.EXTRA_STREAM, uri)
                                 putExtra(android.content.Intent.EXTRA_SUBJECT, voiceNote.label ?: "Voice Note")
                                 addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -310,15 +311,15 @@ fun VoiceNoteCard(
                         Spacer(modifier = Modifier.width(48.dp))
                     }
 
-                    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+                    val playbackSpeed by audioPlayerManager.speed.collectAsState()
                     TextButton(onClick = {
-                        playbackSpeed = when (playbackSpeed) {
+                        val next = when (playbackSpeed) {
                             0.5f -> 1.0f
                             1.0f -> 1.5f
                             1.5f -> 2.0f
                             else -> 0.5f
                         }
-                        audioPlayerManager.setSpeed(playbackSpeed)
+                        audioPlayerManager.setSpeed(next)
                     }) {
                         Text("${playbackSpeed}x", fontSize = 14.sp)
                     }

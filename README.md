@@ -59,6 +59,10 @@ I noticed most diary apps don't have proper voice recording built in, so I decid
 
 New recordings prefer 48 kHz mono AAC at 96 kbps, with 44.1 or 16 kHz fallback. Mic gain starts at +6 dB. Use the gain buttons to adjust it between -6 and +12 dB. A soft limiter rounds off loud peaks. The meter displays the level after gain. If the input stays very quiet for three seconds, check the microphone opening and input route.
 
+Recordings stop automatically at ten minutes of captured audio. Closing the recording sheet asks before discarding. If a finalized clip cannot be saved, keep the app open, free some space and tap **Retry save**. An unsaved recording lives only in the running process. Force-stopping or restarting the app can lose it.
+
+The first successful attachment saves its parent entry. Later text edits are kept as encrypted drafts until saved or discarded. Discarding unsaved changes keeps previously saved attachments. Deleting a voice note hides it from the entry and exports. Its file remains until permanent deletion of the parent entry.
+
 For transcription, leave the entry open for roughly the length of the clip. VoiceDiary feeds the saved audio to the on-device recognizer at normal playback speed to prevent dropped words. Recognition accuracy depends on the installed model and recording.
 
 ### Backups and upgrades
@@ -67,9 +71,13 @@ Choose **Settings > Export all entries**, set a password of at least 12 characte
 
 The first launch upgrades older private attachments and drafts in place. Keep free space for an encrypted copy of the largest attachment. A restore temporarily needs space for every included attachment. Retrying a restore fills in missing media on entries with matching creation time, title and body. Restoring can also bring back attachments you removed after the backup.
 
+Restore allows up to 256 MiB per expanded attachment and 8 GiB of expanded attachments per archive. Allow an additional 64 MiB of free space plus encryption overhead. Matches in Trash are skipped and reported. When a missing file prevents export, repair it or deselect its media type to make a partial backup. Such a backup omits that entire media type.
+
 ### Building
 
 Use JDK 21, Android SDK Platform 36.1 and the Gradle wrapper. On Windows run `./gradlew.bat testDebugUnitTest assembleDebug lintDebug`.
+
+Debug builds install as **VoiceDiary Test** (`com.shushino.voicediary.debug`) alongside the release app. Run `./gradlew.bat connectedDebugAndroidTest` on an empty test installation. The editor test enters synthetic text and recreates the activity. The backup test uses independent encrypted databases and synthetic attachments.
 
 Release builds are unsigned unless you set all four environment variables below. Keep the keystore and its passwords outside Git.
 
@@ -78,7 +86,7 @@ Release builds are unsigned unless you set all four environment variables below.
 - `VOICEDIARY_KEY_ALIAS` selects the signing key.
 - `VOICEDIARY_KEY_PASSWORD` unlocks that key.
 
-The GitHub APKs through v1.2.0 use the original debug certificate for update compatibility. The v1.2.0 release build has debugging disabled. An APK signed with a new key cannot directly update those installations. Verify a restorable backup on a second device before uninstalling anything. Uninstalling deletes local diary data.
+The GitHub APKs through v1.2.1 use the original debug certificate for update compatibility. The v1.2.0 and v1.2.1 release builds have debugging disabled. An APK signed with a new key cannot directly update those installations. Verify a restorable backup on a second device before uninstalling anything. Uninstalling deletes local diary data.
 
 ### Install via APK
 1. Download the latest APK from the [Releases](../../releases) page

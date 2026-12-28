@@ -31,7 +31,8 @@ class CreateEditViewModel @Inject constructor(
     private val diaryRepository: DiaryRepository,
     private val files: com.shushino.voicediary.data.manager.PrivateFiles,
     private val draftManager: DraftManager,
-    savedStateHandle: SavedStateHandle
+    private val savedStateHandle: SavedStateHandle,
+    private val transaction: com.shushino.voicediary.data.manager.RestoreTransaction
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(CreateEditUiState())
@@ -59,64 +60,60 @@ class CreateEditViewModel @Inject constructor(
     private var autoSaveJob: Job? = null
     private val entryId: Long? = savedStateHandle.get<Long>("entryId").takeIf { it != -1L }
 
+    private val saveMutex = Mutex()
+    private var baseline = CreateEditUiState().draft()
+    private var draftReadable = true
+    private fun CreateEditUiState.draft() = EntryDraft(title, body, selectedMood.name, tags)
+    fun hasChanges() = state.value.draft() != baseline || !draftReadable
+    fun dismissError() = _state.update { it.copy(error = null) }
+
     init {
-        _state.update { it.copy(entryId = entryId) }
-        if (entryId != null) {
-            loadEntry(entryId)
-            // Skip draft restore for existing entries
-        } else {
-            checkDraft()
-            startAutoSave()
-        }
-    }
-
-    private fun loadEntry(id: Long) {
+        _state.update { it.copy(entryId = entryId, isLoading = true) }
         viewModelScope.launch {
-            _state.update { it.copy(isLoading = true) }
-            diaryRepository.getEntryById(id).firstOrNull()?.let { entry ->
-                _state.update { it.copy(
-                    title = entry.title ?: "",
-                    body = entry.body,
-                    selectedMood = entry.mood,
-                    tags = entry.tags,
-                    wordCount = countWords(entry.body),
-                    originalCreatedAt = entry.createdAt,
-                    isLoading = false
-                ) }
+            if (entryId != null) {
+                val row = try {
+                    diaryRepository.getEntryById(entryId).firstOrNull()
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    null
+                }
+                if (row == null) {
+                    _state.update { it.copy(error = "Cannot load this entry. Go back and try again.") }
+                    return@launch
+                }
+                _state.update { it.copy(title = row.title.orEmpty(), body = row.body,
+                    selectedMood = row.mood, tags = row.tags, wordCount = countWords(row.body),
+                    originalCreatedAt = row.createdAt) }
+                baseline = state.value.draft()
             }
-        }
-    }
-
-    private fun checkDraft() {
-        viewModelScope.launch {
-            draftManager.draftFlow.firstOrNull()?.let { draft ->
-                _state.update { it.copy(
-                    title = draft.title,
-                    body = draft.body,
-                    selectedMood = try { Mood.valueOf(draft.mood) } catch (e: Exception) { Mood.NEUTRAL },
-                    tags = draft.tags,
-                    wordCount = countWords(draft.body),
-                    showDraftRestoredBanner = true
-                ) }
+            try {
+                draftManager.draftFlow(entryId).firstOrNull()?.let { draft ->
+                    _state.update { it.copy(title = draft.title, body = draft.body,
+                        selectedMood = Mood.valueOf(draft.mood), tags = draft.tags,
+                        wordCount = countWords(draft.body), showDraftRestoredBanner = true) }
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                draftReadable = false
+                _state.update { it.copy(error = "Draft unreadable. Autosave paused. Save or discard to replace it.") }
             }
-        }
-    }
-
-    private fun startAutoSave() {
-        autoSaveJob?.cancel()
-        autoSaveJob = viewModelScope.launch {
-            while (true) {
-                delay(10000) // 10 seconds
-                val currentState = _state.value
-                if (currentState.title.isNotBlank() || currentState.body.isNotBlank()) {
-                    draftManager.saveDraft(
-                        EntryDraft(
-                            title = currentState.title,
-                            body = currentState.body,
-                            mood = currentState.selectedMood.name,
-                            tags = currentState.tags
-                        )
-                    )
+            _state.update { it.copy(isLoading = false) }
+            autoSaveJob = viewModelScope.launch {
+                var last = state.value.draft()
+                while (true) {
+                    delay(1500)
+                    saveMutex.withLock {
+                        val current = state.value
+                        if (!draftReadable || current.draft() == last) return@withLock
+                        try {
+                            if (hasChanges()) draftManager.saveDraft(current.draft(), current.entryId)
+                            else draftManager.clearDraft(current.entryId)
+                            last = current.draft()
+                        } catch (e: Exception) {
+                            if (e is kotlinx.coroutines.CancellationException) throw e
+                            _state.update { it.copy(error = "Draft not saved. Check free storage.") }
+                        }
+                    }
                 }
             }
         }
@@ -148,25 +145,16 @@ class CreateEditViewModel @Inject constructor(
         _state.update { it.copy(showDraftRestoredBanner = false) }
     }
 
-    /** Clears the autosaved draft (Back on a new entry = "discard"). */
-    fun discardDraft() {
-        autoSaveJob?.cancel()
-        viewModelScope.launch {
-            draftManager.clearDraft()
-        }
-    }
+    fun discardDraft() = finishEditing(discard = true)
 
-    fun addVoiceNote(voiceNote: VoiceNote) {
-        viewModelScope.launch {
-            diaryRepository.addVoiceNote(voiceNote)
-        }
+    suspend fun attachVoiceNote(note: VoiceNote) = attach { id ->
+        diaryRepository.addVoiceNote(note.copy(entryId = id))
     }
 
     suspend fun attachPhoto(context: Context, uri: Uri): Boolean {
         val path = copyImageToInternal(context, uri) ?: return false
         return try {
-            val id = ensureEntry()
-            diaryRepository.addPhoto(Photo(entryId = id, filePath = path, createdAt = System.currentTimeMillis()))
+            attach { id -> diaryRepository.addPhoto(Photo(entryId = id, filePath = path, createdAt = System.currentTimeMillis())) }
             true
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
@@ -199,21 +187,41 @@ class CreateEditViewModel @Inject constructor(
         }
     }
 
-    private val saveMutex = Mutex()
 
-    suspend fun ensureEntry(): Long = saveMutex.withLock {
-        state.value.entryId ?: persist()
+
+    private suspend fun attach(insert: suspend (Long) -> Unit) = saveMutex.withLock {
+        check(!state.value.isLoading && !state.value.isSaving)
+        val before = state.value
+        val row = before.row()
+        var id = before.entryId
+        withContext(kotlinx.coroutines.NonCancellable) {
+            transaction.run {
+                if (id == null) id = diaryRepository.createEntry(row)
+                insert(requireNotNull(id))
+            }
+            if (before.entryId == null) {
+                bindEntry(requireNotNull(id), row.createdAt, before)
+                if (draftReadable) runCatching { draftManager.clearDraft(null) }
+                    .onFailure { _state.update { it.copy(error = "Attachment saved. Old draft could not be cleared.") } }
+            }
+        }
     }
 
-    private suspend fun persist(): Long {
-        val currentState = _state.value
+    private fun bindEntry(id: Long, created: Long, before: CreateEditUiState) {
+        savedStateHandle["entryId"] = id
+        baseline = before.draft()
+        _state.update { it.copy(entryId = id, originalCreatedAt = created) }
+    }
+
+    private fun CreateEditUiState.row(): DiaryEntry {
+        val currentState = this
         val now = System.currentTimeMillis()
         val createdAt = if (currentState.entryId != null && currentState.entryId != -1L) {
             currentState.originalCreatedAt ?: now
         } else {
             now
         }
-        val entry = DiaryEntry(
+        return DiaryEntry(
             id = currentState.entryId ?: 0L,
             title = currentState.title,
             body = currentState.body,
@@ -223,25 +231,30 @@ class CreateEditViewModel @Inject constructor(
             updatedAt = now,
             deletedAt = null
         )
-        if (currentState.entryId != null && currentState.entryId != -1L) {
-            diaryRepository.updateEntry(entry)
-        } else {
-            val newEntryId = diaryRepository.createEntry(entry)
-            _state.update { it.copy(entryId = newEntryId, originalCreatedAt = createdAt) }
-            autoSaveJob?.cancel()
-            draftManager.clearDraft()
-        }
-        return requireNotNull(state.value.entryId)
     }
 
-    fun saveEntry() {
-        if (_state.value.isSaving) return
+    fun saveEntry() = finishEditing(discard = false)
+
+    private fun finishEditing(discard: Boolean) {
+        if (state.value.isSaving || state.value.isLoading) return
         _state.update { it.copy(isSaving = true) }
         viewModelScope.launch {
             try {
-                saveMutex.withLock { persist() }
-                autoSaveJob?.cancel()
+                saveMutex.withLock {
+                    val before = state.value
+                    if (!discard) {
+                        val row = before.row()
+                        if (before.entryId == null) {
+                            bindEntry(diaryRepository.createEntry(row), row.createdAt, before)
+                        } else diaryRepository.updateEntry(row)
+                    }
+                    draftManager.clearDraft(before.entryId)
+                    autoSaveJob?.cancel()
+                }
                 _eventFlow.emit(CreateEditEvent.Saved)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _state.update { it.copy(error = "Could not finish. Check storage and retry.") }
             } finally {
                 _state.update { it.copy(isSaving = false) }
             }

@@ -57,7 +57,7 @@ class BackupDeviceTest {
             Fixture(context, root.resolve("destination").apply { mkdir() }).use { dest ->
                 assertTrue(dest.backups.importBackup(uri, "wrong-password").isFailure)
                 assertTrue(dest.repo.getAllEntriesSync().isEmpty())
-                repeat(2) {
+                repeat(3) { iteration ->
                     dest.backups.importBackup(uri, pass).getOrThrow()
                     val restored = dest.repo.getAllEntriesSync().single()
                     assertEquals(entry.copy(id = restored.id), restored)
@@ -68,6 +68,16 @@ class BackupDeviceTest {
                     assertEquals(2500L, note.durationMs)
                     assertArrayEquals(audio, dest.storage.read(File(note.filePath)).use { it.readBytes() })
                     assertArrayEquals(photo, dest.storage.read(File(picture.filePath)).use { it.readBytes() })
+                    if (iteration == 0) {
+                        assertTrue(File(picture.filePath).delete())
+                        assertTrue(File(note.filePath).delete())
+                    }
+                    if (iteration == 2) {
+                        assertTrue(dest.backups.importBackup(uri, "incorrect-password").isFailure)
+                        assertEquals(restored, dest.repo.getAllEntriesSync().single())
+                        assertArrayEquals(audio, dest.storage.read(File(note.filePath)).use { it.readBytes() })
+                        assertArrayEquals(photo, dest.storage.read(File(picture.filePath)).use { it.readBytes() })
+                    }
                 }
             }
         } finally {

@@ -226,15 +226,20 @@ class BackupManagerTest {
         assert(importedNote.captured.createdAt > 0L)
     }
 
-    private fun backupWithPhoto(includeFile: Boolean): ByteArray {
+    private fun backupWithPhoto(includeFile: Boolean, second: Boolean = false): ByteArray {
         val stream = ByteArrayOutputStream()
         java.util.zip.ZipOutputStream(stream).use { zip ->
             zip.putNextEntry(java.util.zip.ZipEntry("manifest.json"))
+            val more = if (second) """,{"originalFilename":"b.jpg"}""" else ""
             zip.write("""[{"id":1,"title":"Trip","body":"B","mood":"CALM","tags":[],
-                "createdAt":1,"updatedAt":2,"voiceNotes":[],"photos":[{"originalFilename":"a.jpg"}]}]""".toByteArray())
+                "createdAt":1,"updatedAt":2,"voiceNotes":[],"photos":[{"originalFilename":"a.jpg"}$more]}]""".toByteArray())
             if (includeFile) {
                 zip.putNextEntry(java.util.zip.ZipEntry("photos/1_a.jpg"))
                 zip.write("picture".toByteArray())
+                if (second) {
+                    zip.putNextEntry(java.util.zip.ZipEntry("photos/1_b.jpg"))
+                    zip.write("another".toByteArray())
+                }
             }
         }
         return stream.toByteArray()
@@ -293,5 +298,39 @@ class BackupManagerTest {
         }
         assertTrue(result.isFailure)
         assertTrue(result.exceptionOrNull()?.message?.contains("manifest.json") == true)
+    }
+
+    @Test fun restoreLimitsCleanUpStagedFiles() = runBlocking {
+        for ((single, total) in listOf(6L to 100L, 10L to 12L)) {
+            val result = runCatching {
+                backupManager.importFromStream(backupWithPhoto(true, true).inputStream(), filesRoot, single, total)
+            }
+            assertTrue(result.exceptionOrNull() is RestoreLimitException)
+            assertTrue(filesRoot.walk().none { it.isFile })
+        }
+        coVerify(exactly = 0) { diaryRepository.createEntry(any()) }
+    }
+
+    @Test fun repairKeepsRowIdAndCanBeExportedAgain() = runBlocking {
+        val entry = DiaryEntry(id = 7, title = "Trip", body = "B", mood = Mood.CALM,
+            tags = emptyList(), createdAt = 1, updatedAt = 2, deletedAt = null)
+        coEvery { diaryRepository.getAllEntriesSync() } returns listOf(entry)
+        var row = Photo(id = 45, entryId = 7, filePath = File(filesRoot, "a.jpg").path, createdAt = 10)
+        every { diaryRepository.getPhotosForEntry(7) } answers { flowOf(listOf(row)) }
+        coEvery { diaryRepository.addPhoto(any()) } coAnswers { row = firstArg() }
+        repeat(2) { backupManager.importFromStream(backupWithPhoto(true).inputStream()) }
+        assertEquals(45L, row.id)
+        assertTrue(File(row.filePath).isFile)
+        coVerify(exactly = 1) { diaryRepository.addPhoto(any()) }
+        backupManager.exportToStream(listOf(entry), ByteArrayOutputStream(), false, true)
+    }
+
+    @Test fun trashMatchIsReportedAndLeftUntouched() = runBlocking {
+        coEvery { diaryRepository.getAllEntriesSync() } returns listOf(
+            DiaryEntry(id = 7, title = "Trip", body = "B", mood = Mood.CALM, tags = emptyList(),
+                createdAt = 1, updatedAt = 2, deletedAt = 3, isDeleted = true))
+        assertTrue(backupManager.importFromStream(backupWithPhoto(true).inputStream()).contains("Skipped 1"))
+        assertTrue(filesRoot.walk().none { it.isFile })
+        coVerify(exactly = 0) { diaryRepository.addPhoto(any()) }
     }
 }

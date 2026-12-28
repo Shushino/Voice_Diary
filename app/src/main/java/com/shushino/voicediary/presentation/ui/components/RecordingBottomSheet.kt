@@ -32,20 +32,26 @@ import com.google.accompanist.permissions.rememberPermissionState
 import com.shushino.voicediary.data.manager.VoiceGain
 import kotlin.math.log10
 import com.shushino.voicediary.presentation.viewmodel.RecordingViewModel
-import kotlinx.coroutines.flow.collectLatest
 import java.io.File
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalPermissionsApi::class)
 @Composable
 fun RecordingBottomSheet(
-    entryId: Long,
+    attach: suspend (com.shushino.voicediary.domain.model.VoiceNote) -> Unit,
     onDismiss: () -> Unit,
     onSaved: () -> Unit,
     viewModel: RecordingViewModel = hiltViewModel()
 ) {
     val state by viewModel.state.collectAsState()
-    val sheetState = rememberModalBottomSheetState()
+    var confirm by remember { mutableStateOf(false) }
+    val latest by rememberUpdatedState(state)
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { target ->
+        if (target == SheetValue.Hidden && (latest.isRecording || latest.retry || latest.isSaving)) {
+            if (!latest.isSaving && !latest.isFinished) confirm = true
+            false
+        } else true
+    })
     val context = LocalContext.current
 
     val audioPermissionState = rememberPermissionState(Manifest.permission.RECORD_AUDIO)
@@ -53,13 +59,13 @@ fun RecordingBottomSheet(
 
     // Observe permission status changes
     LaunchedEffect(audioPermissionState.status) {
-        if (audioPermissionState.status.isGranted && !state.isRecording && !state.isFinished) {
+        if (audioPermissionState.status.isGranted && state == com.shushino.voicediary.presentation.viewmodel.RecordingUiState(gainDb = state.gainDb)) {
             showPermissionDeniedMessage = false
             val voiceNotesDir = File(context.cacheDir, "recording")
             if (!voiceNotesDir.exists()) voiceNotesDir.mkdirs()
             val fileName = "rec_${System.currentTimeMillis()}.m4a"
             try {
-                viewModel.start(File(voiceNotesDir, fileName).absolutePath)
+                viewModel.start(File(voiceNotesDir, fileName).absolutePath, attach)
             } catch (error: Exception) {
                 Toast.makeText(context, "Could not start the microphone", Toast.LENGTH_LONG).show()
                 viewModel.reset()
@@ -77,42 +83,40 @@ fun RecordingBottomSheet(
         }
     }
 
-    LaunchedEffect(Unit) {
-        viewModel.eventFlow.collectLatest { event ->
-            when (event) {
-                RecordingViewModel.RecordingEvent.SaveFailed -> {
-                    Toast.makeText(context, "Recording could not be saved", Toast.LENGTH_LONG).show()
-                    viewModel.reset()
-                    onDismiss()
-                }
-                RecordingViewModel.RecordingEvent.Saved -> {
-                    onSaved()
-                    // Reset so reopening the sheet starts a fresh recording
-                    // (the VM outlives the sheet — it is scoped to the entry screen).
-                    viewModel.reset()
-                    onDismiss()
-                }
-                RecordingViewModel.RecordingEvent.RecordingTooShort -> {
-                    // Stopped before any audio was captured; nothing was saved.
-                    viewModel.reset()
-                    onDismiss()
-                }
-                RecordingViewModel.RecordingEvent.MaxDurationReached -> {
-                    viewModel.stopAndSave(entryId)
-                }
-            }
-        }
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = {
-            if (state.isSaving) return@ModalBottomSheet
-            if (state.isRecording) {
-                viewModel.discard()
-            }
+    LaunchedEffect(state.isFinished, state.failed) {
+        if (state.isFinished || state.failed) {
+            if (state.isFinished && state.interrupted) {
+                Toast.makeText(context, "Recording interrupted. Saved the available audio.", Toast.LENGTH_LONG).show()
+            } else if (state.isFinished) onSaved()
+            else Toast.makeText(context, "Could not finalize a playable recording", Toast.LENGTH_LONG).show()
             viewModel.reset()
             onDismiss()
-        },
+        }
+    }
+    val view = androidx.compose.ui.platform.LocalView.current
+    DisposableEffect(view, state.isRecording) {
+        val previous = view.keepScreenOn
+        if (state.isRecording) view.keepScreenOn = true
+        onDispose { view.keepScreenOn = previous }
+    }
+    val requestClose = {
+        if (!state.isSaving) {
+            if (state.isRecording || state.retry) confirm = true else onDismiss()
+        }
+    }
+    if (confirm && !state.isSaving) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("Discard recording?") },
+        text = { Text("This recording will be permanently lost.") },
+        confirmButton = { TextButton(onClick = {
+            confirm = false
+            viewModel.discard()
+            onDismiss()
+        }) { Text("Discard") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Keep recording") } }
+    )
+    ModalBottomSheet(
+        onDismissRequest = requestClose,
         sheetState = sheetState,
         dragHandle = { if (!state.isRecording) BottomSheetDefaults.DragHandle() }
     ) {
@@ -122,6 +126,11 @@ fun RecordingBottomSheet(
                 .padding(bottom = 48.dp, top = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            if (state.retry) {
+                Text("Save failed. Free up space and retry before leaving.")
+                Button(onClick = viewModel::stopAndSave) { Text("Retry save") }
+            }
+            if (state.isSaving) CircularProgressIndicator()
             WaveformVisualizer(
                 amplitudes = state.amplitudes,
                 modifier = Modifier
@@ -191,10 +200,7 @@ fun RecordingBottomSheet(
                 // Discard
                 IconButton(
                     enabled = !state.isSaving,
-                    onClick = {
-                        viewModel.discard()
-                        onDismiss()
-                    }
+                    onClick = requestClose
                 ) {
                     Icon(Icons.Default.Close, contentDescription = "Discard", modifier = Modifier.size(32.dp))
                 }
@@ -234,7 +240,7 @@ fun RecordingBottomSheet(
 
                     // Stop and Save
                     IconButton(
-                        onClick = { viewModel.stopAndSave(entryId) },
+                        onClick = { viewModel.stopAndSave() },
                         enabled = state.isRecording
                     ) {
                         Surface(

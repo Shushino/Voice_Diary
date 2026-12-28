@@ -70,9 +70,9 @@ class DiaryRepositoryImpl @Inject constructor(
     override suspend fun hardDeleteEntry(id: Long) {
         val voiceNotes = voiceNoteDao.getVoiceNotesForEntry(id)
         val photos = photoDao.getPhotosForEntry(id)
+        entryDao.hardDeleteEntry(id)
         deleteVoiceNoteFiles(voiceNotes)
         deletePhotoFiles(photos)
-        entryDao.hardDeleteEntry(id)
     }
 
     override suspend fun emptyTrash() {
@@ -80,10 +80,10 @@ class DiaryRepositoryImpl @Inject constructor(
         if (trashedIds.isNotEmpty()) {
             val voiceNotes = voiceNoteDao.getVoiceNotesForEntries(trashedIds)
             val photos = photoDao.getPhotosForEntries(trashedIds)
+            entryDao.emptyTrash()
             deleteVoiceNoteFiles(voiceNotes)
             deletePhotoFiles(photos)
-        }
-        entryDao.emptyTrash()
+        } else entryDao.emptyTrash()
     }
 
     override suspend fun restoreEntry(id: Long) {
@@ -128,10 +128,8 @@ class DiaryRepositoryImpl @Inject constructor(
 
     override suspend fun deletePhoto(id: Long) {
         val photo = photoDao.getById(id)
-        if (photo != null) {
-            deletePhotoFiles(listOf(photo))
-        }
         photoDao.delete(id)
+        if (photo != null) deletePhotoFiles(listOf(photo))
     }
 
     private fun EntryEntity.toDomainFromEntity(): DiaryEntry {
@@ -178,7 +176,7 @@ class DiaryRepositoryImpl @Inject constructor(
             tags = gson.toJson(this.tags),
             createdAt = this.createdAt,
             updatedAt = this.updatedAt,
-            isDeleted = this.deletedAt != null,
+            isDeleted = this.isDeleted || this.deletedAt != null,
             deletedAt = this.deletedAt
         )
     }

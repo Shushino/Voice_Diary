@@ -64,7 +64,7 @@ class LockViewModel @Inject constructor(
 
     fun onBiometricSuccess() {
         lockManager.setUnlocked(true)
-        _state.update { it.copy(isUnlocked = true) }
+        _state.update { it.copy(pinInput = "") }
     }
 
     private fun verifyPin() {
@@ -75,7 +75,7 @@ class LockViewModel @Inject constructor(
                 failedAttempts = 0
                 lockoutUntilRealtime = 0
                 lockManager.setUnlocked(true)
-                _state.update { it.copy(isUnlocked = true, errorMessage = null, isVerifying = false, lockoutRemainingSec = 0) }
+                _state.update { it.copy(pinInput = "", errorMessage = null, isVerifying = false, lockoutRemainingSec = 0) }
             } else {
                 failedAttempts++
                 var message = "Incorrect PIN"
@@ -119,7 +119,6 @@ class LockViewModel @Inject constructor(
 
 data class LockUiState(
     val isPinSet: Boolean = false,
-    val isUnlocked: Boolean = false,
     val pinInput: String = "",
     val errorMessage: String? = null,
     val isBiometricAvailable: Boolean = false,

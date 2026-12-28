@@ -155,7 +155,7 @@ class HomeViewModel @Inject constructor(
         monthLoadJob?.cancel()
         monthLoadJob = viewModelScope.launch {
             val start = month.atDay(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-            val end = month.atEndOfMonth().atTime(23, 59, 59).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+            val end = month.plusMonths(1).atDay(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli() - 1L
             
             diaryRepository.getEntriesInDateRange(start, end).collect { entries ->
                 _monthEntries.value = entries

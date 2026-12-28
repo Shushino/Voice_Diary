@@ -8,6 +8,7 @@ data class CreateEditUiState(
     val selectedMood: Mood = Mood.NEUTRAL,
     val tags: List<String> = emptyList(),
     val wordCount: Int = 0,
+    val error: String? = null,
     val isSaving: Boolean = false,
     val isLoading: Boolean = false,
     val entryId: Long? = null,

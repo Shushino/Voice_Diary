@@ -32,6 +32,9 @@ class AudioPlayerManager @Inject constructor(
     private val _currentPositionMs = MutableStateFlow(0L)
     val currentPositionMs: StateFlow<Long> = _currentPositionMs.asStateFlow()
 
+    private val _speed = MutableStateFlow(1f)
+    val speed = _speed.asStateFlow()
+
     private val _durationMs = MutableStateFlow(0L)
     val durationMs: StateFlow<Long> = _durationMs.asStateFlow()
 
@@ -59,7 +62,7 @@ class AudioPlayerManager @Inject constructor(
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_READY) {
-                            _durationMs.value = mediaController.duration
+                            _durationMs.value = mediaController.duration.coerceAtLeast(0L)
                         } else if (playbackState == Player.STATE_ENDED) {
                             _isPlaying.value = false
                             _currentPositionMs.value = 0
@@ -70,6 +73,7 @@ class AudioPlayerManager @Inject constructor(
                     }
 
                     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        _durationMs.value = 0L
                         _currentFilePath.value = mediaItem?.mediaId
                         _currentPositionMs.value = 0
                     }
@@ -107,6 +111,7 @@ class AudioPlayerManager @Inject constructor(
                     .setMediaId(filePath)
                     .setUri(mediaUri(context, filePath))
                     .build()
+                _durationMs.value = 0L
                 controller.setMediaItem(mediaItem)
                 controller.prepare()
                 controller.play()
@@ -131,11 +136,16 @@ class AudioPlayerManager @Inject constructor(
         player.play()
     }
 
-    fun seekTo(positionMs: Long) {
-        runOnController { it.seekTo(positionMs) }
+    fun seekTo(path: String, positionMs: Long) {
+        runOnController { player ->
+            seekTarget(path, player.currentMediaItem?.mediaId, positionMs, player.duration)?.let {
+                player.seekTo(it)
+            }
+        }
     }
 
     fun setSpeed(speed: Float) {
+        _speed.value = speed
         runOnController { it.setPlaybackSpeed(speed) }
     }
 
@@ -180,3 +190,6 @@ class AudioPlayerManager @Inject constructor(
         updateJob = null
     }
 }
+
+internal fun seekTarget(path: String, active: String?, position: Long, duration: Long): Long? =
+    if (path == active && duration > 0) position.coerceIn(0L, duration) else null

@@ -6,13 +6,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.shushino.voicediary.data.manager.AudioRecorderManager
 import com.shushino.voicediary.domain.model.VoiceNote
-import com.shushino.voicediary.domain.repository.DiaryRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -27,6 +26,9 @@ data class RecordingUiState(
     val elapsedMs: Long = 0L,
     val amplitudes: List<Float> = emptyList(),
     val showWarning: Boolean = false,
+    val interrupted: Boolean = false,
+    val retry: Boolean = false,
+    val failed: Boolean = false,
     val isFinished: Boolean = false
 )
 
@@ -34,15 +36,16 @@ data class RecordingUiState(
 class RecordingViewModel @Inject constructor(
     @dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context,
     private val files: com.shushino.voicediary.data.manager.PrivateFiles,
-    private val recorderManager: AudioRecorderManager,
-    private val diaryRepository: DiaryRepository
+    private val recorderManager: AudioRecorderManager
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(RecordingUiState())
     val state = _state.asStateFlow()
 
-    private val _eventFlow = MutableSharedFlow<RecordingEvent>()
-    val eventFlow = _eventFlow.asSharedFlow()
+    private var attach: (suspend (VoiceNote) -> Unit)? = null
+    private var cleared = false
+    internal var now: () -> Long = { SystemClock.elapsedRealtime() }
+    internal var io: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO
 
     private var timerJob: Job? = null
     private var samplerJob: Job? = null
@@ -55,7 +58,7 @@ class RecordingViewModel @Inject constructor(
     private var autoStopTriggered = false
 
     private fun currentElapsedMs(): Long =
-        accumulatedMs + if (segmentStartRealtime > 0) SystemClock.elapsedRealtime() - segmentStartRealtime else 0L
+        accumulatedMs + if (segmentStartRealtime > 0) now() - segmentStartRealtime else 0L
 
     fun adjustGain(step: Int) {
         val choices = VoiceGain.presets
@@ -65,15 +68,16 @@ class RecordingViewModel @Inject constructor(
         _state.update { it.copy(gainDb = db) }
     }
 
-    fun start(outputPath: String) {
+    fun start(outputPath: String, save: suspend (VoiceNote) -> Unit) {
         check(recording == null && !_state.value.isSaving)
         val file = File(outputPath)
         recorderManager.setGain(state.value.gainDb)
         recording = recorderManager.startRecording(file)
         recordingName = file.name
+        attach = save
         accumulatedMs = 0L
         autoStopTriggered = false
-        segmentStartRealtime = SystemClock.elapsedRealtime()
+        segmentStartRealtime = now()
         _state.update {
             it.copy(
                 isRecording = true,
@@ -90,7 +94,7 @@ class RecordingViewModel @Inject constructor(
 
     fun pause() {
         if (!_state.value.isRecording || _state.value.isPaused) return
-        recorderManager.pauseRecording()
+        try { recorderManager.pauseRecording() } catch (_: Exception) { stopAndSave(); return }
         accumulatedMs = currentElapsedMs()
         segmentStartRealtime = 0L
         _state.update { it.copy(isPaused = true, elapsedMs = accumulatedMs) }
@@ -100,78 +104,70 @@ class RecordingViewModel @Inject constructor(
 
     fun resume() {
         if (!_state.value.isRecording || !_state.value.isPaused) return
-        recorderManager.resumeRecording()
-        segmentStartRealtime = SystemClock.elapsedRealtime()
+        try { recorderManager.resumeRecording() } catch (_: Exception) { stopAndSave(); return }
+        segmentStartRealtime = now()
         _state.update { it.copy(isPaused = false) }
         startTimer()
         startSampler()
     }
 
-    fun stopAndSave(entryId: Long) {
-        // Idempotent: a second Stop tap (or a max-duration tick racing the user) must not
-        // save twice or act while no recording is live.
-        if (!_state.value.isRecording) return
-        _state.update { it.copy(isRecording = false) }
+    fun stopAndSave() {
+        val current = state.value
+        if (current.isSaving || (!current.isRecording && !current.retry)) return
         stopJobs()
-
-        val source = recording
-        recording = null
-        val name = recordingName
-        val duration = currentElapsedMs()
-        val stopped = recorderManager.stopRecording()
-
-        if (!stopped || source == null || name == null) {
-            // No usable audio was captured (e.g. sub-second recording) — clean up the
-            // empty file instead of saving a broken voice note.
-            source?.close()
-            _state.update { it.copy(isPaused = false, isFinished = true) }
-            viewModelScope.launch { _eventFlow.emit(RecordingEvent.RecordingTooShort) }
-            return
-        }
-
-        _state.update { it.copy(isSaving = true) }
+        val source = requireNotNull(recording)
+        val name = requireNotNull(recordingName)
+        val duration = if (current.retry) current.elapsedMs else currentElapsedMs()
+        _state.update { it.copy(isRecording = false, isSaving = true, retry = false, elapsedMs = duration) }
         viewModelScope.launch {
-            val dest = File(context.filesDir, "voicenotes/$name")
-            try {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    source.seek(0)
-                    files.write(dest, java.nio.channels.Channels.newInputStream(source.channel))
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val dest = File(context.filesDir, "voicenotes/$name")
+                if (!current.retry && !withContext(io) { recorderManager.stopRecording() }) {
+                    source.close()
+                    recording = null
+                    _state.update { it.copy(isSaving = false, failed = true) }
+                    return@withContext
                 }
-                diaryRepository.addVoiceNote(
-                    VoiceNote(
-                        entryId = entryId,
-                        filePath = dest.absolutePath,
-                        durationMs = duration,
-                        createdAt = System.currentTimeMillis(),
-                        label = null,
-                        transcript = null,
-                        deletedAt = null
-                    )
-                )
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                dest.delete()
-                _eventFlow.emit(RecordingEvent.SaveFailed)
-                return@launch
-            } finally {
+                try {
+                    withContext(io) {
+                        source.seek(0)
+                        files.write(dest, java.nio.channels.Channels.newInputStream(source.channel))
+                    }
+                    requireNotNull(attach).invoke(VoiceNote(
+                        entryId = 0, filePath = dest.absolutePath, durationMs = duration,
+                        createdAt = System.currentTimeMillis(), label = null, transcript = null, deletedAt = null
+                    ))
+                } catch (e: Exception) {
+                    dest.delete()
+                    if (cleared) source.close()
+                    _state.update { it.copy(isSaving = false, retry = true) }
+                    return@withContext
+                }
                 source.close()
-                _state.update { it.copy(isSaving = false) }
+                recording = null
+                _state.update { it.copy(isSaving = false, isFinished = true) }
             }
-            _state.update { it.copy(isPaused = false, isFinished = true) }
-            _eventFlow.emit(RecordingEvent.Saved)
         }
     }
 
     fun discard() {
-        if (_state.value.isRecording) {
-            recorderManager.stopRecording()
-            recording?.close()
+        if (state.value.isSaving) return
+        stopJobs()
+        val source = recording
+        val live = state.value.isRecording
+        recording = null
+        _state.update { it.copy(isRecording = false, isSaving = true) }
+        viewModelScope.launch {
+            withContext(io + kotlinx.coroutines.NonCancellable) {
+                if (live) recorderManager.stopRecording()
+                source?.close()
+            }
+            reset()
         }
-        reset()
     }
 
     fun reset() {
-        recording = null
+        attach = null
         recordingName = null
         stopJobs()
         _state.update { RecordingUiState(gainDb = it.gainDb) }
@@ -185,7 +181,7 @@ class RecordingViewModel @Inject constructor(
                 val elapsed = currentElapsedMs()
                 if (elapsed >= maxDurationMs && !autoStopTriggered) {
                     autoStopTriggered = true
-                    stopAndSaveAutomatic()
+                    stopAndSave()
                     return@launch
                 }
                 _state.update {
@@ -198,21 +194,14 @@ class RecordingViewModel @Inject constructor(
         }
     }
 
-    private fun stopAndSaveAutomatic() {
-        // The sheet listens for this and calls stopAndSave(entryId), which is now idempotent.
-        viewModelScope.launch {
-            _eventFlow.emit(RecordingEvent.MaxDurationReached)
-        }
-    }
-
     private fun startSampler() {
         samplerJob?.cancel()
         samplerJob = viewModelScope.launch {
             while (true) {
                 delay(100)
                 if (recorderManager.hasFailed()) {
-                    discard()
-                    viewModelScope.launch { _eventFlow.emit(RecordingEvent.SaveFailed) }
+                    _state.update { it.copy(interrupted = true) }
+                    stopAndSave()
                     return@launch
                 }
                 val amplitude = recorderManager.getAmplitude().toFloat()
@@ -231,9 +220,14 @@ class RecordingViewModel @Inject constructor(
 
     override fun onCleared() {
         stopJobs()
-        if (_state.value.isRecording) {
-            recorderManager.stopRecording()
-            recording?.close() // Discard incomplete recording
+        cleared = true
+        if (!state.value.isSaving) {
+            val source = recording
+            val live = state.value.isRecording
+            if (source != null) kotlinx.coroutines.CoroutineScope(io).launch {
+                if (live) recorderManager.stopRecording()
+                source.close()
+            }
         }
         super.onCleared()
     }
@@ -241,14 +235,5 @@ class RecordingViewModel @Inject constructor(
     companion object {
         private const val warnThresholdMs = 9 * 60 * 1000L
         private const val maxDurationMs = 10 * 60 * 1000L
-    }
-
-    sealed class RecordingEvent {
-        object SaveFailed : RecordingEvent()
-        object Saved : RecordingEvent()
-        object MaxDurationReached : RecordingEvent()
-
-        /** Recording stopped before any audio was captured; nothing was saved. */
-        object RecordingTooShort : RecordingEvent()
     }
 }

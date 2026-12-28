@@ -13,8 +13,8 @@ android {
         applicationId = "com.shushino.voicediary"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.2.0"
+        versionCode = 8
+        versionName = "1.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     val releaseStore = providers.environmentVariable("VOICEDIARY_KEYSTORE").orNull
@@ -29,6 +29,11 @@ android {
     }
 
     buildTypes {
+        // Device tests must never replace a user's installed diary.
+        debug {
+            applicationIdSuffix = ".debug"
+        }
+
         release {
             signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true

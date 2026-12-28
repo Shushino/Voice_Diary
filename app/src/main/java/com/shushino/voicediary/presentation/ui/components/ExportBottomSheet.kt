@@ -130,11 +130,32 @@ private suspend fun exportEntryAsPdf(context: Context, entry: DiaryEntry) = with
     var currentPage = startNewPage()
     var canvas = currentPage.canvas
 
-    // Title
+    fun drawWrapped(text: String) {
+        for (paragraph in text.lineSequence()) {
+            var start = 0
+            do {
+                if (yPos + paint.textSize * 1.5f > maxContentHeight) {
+                    pdfDocument.finishPage(currentPage)
+                    currentPage = startNewPage()
+                    canvas = currentPage.canvas
+                    yPos = margin + paint.textSize
+                }
+                var end = start + paint.breakText(paragraph, start, paragraph.length, true, contentWidth, null)
+                if (end < paragraph.length) {
+                    val space = paragraph.lastIndexOf(' ', end - 1)
+                    if (space > start) end = space + 1
+                    if (end <= start) end = paragraph.offsetByCodePoints(start, 1)
+                }
+                canvas.drawText(paragraph, start, end, margin, yPos, paint)
+                yPos += paint.textSize * 1.5f
+                start = end
+            } while (start < paragraph.length)
+        }
+    }
+
     paint.textSize = 24f
     paint.isFakeBoldText = true
-    canvas.drawText(entry.title ?: "Untitled", margin, yPos, paint)
-    yPos += 40f
+    drawWrapped(entry.title ?: "Untitled")
 
     // Date + Mood
     val dateFormat = SimpleDateFormat("EEEE, dd MMMM yyyy", Locale.getDefault())
@@ -148,8 +169,7 @@ private suspend fun exportEntryAsPdf(context: Context, entry: DiaryEntry) = with
     if (entry.tags.isNotEmpty()) {
         paint.textSize = 12f
         paint.color = android.graphics.Color.GRAY
-        canvas.drawText("Tags: ${entry.tags.joinToString(", ")}", margin, yPos, paint)
-        yPos += 20f
+        drawWrapped("Tags: ${entry.tags.joinToString(", ")}")
     }
 
     // Horizontal Rule
@@ -158,45 +178,11 @@ private suspend fun exportEntryAsPdf(context: Context, entry: DiaryEntry) = with
     canvas.drawLine(margin, yPos, pageWidth - margin, yPos, paint)
     yPos += 25f
 
-    // Body (Manual word wrap + Pagination)
     paint.textSize = 13f
-    val words = entry.body.split(Regex("\\s+"))
-    var currentLine = StringBuilder()
-
-    for (word in words) {
-        val testLine = if (currentLine.isEmpty()) word else "$currentLine $word"
-        if (paint.measureText(testLine) <= contentWidth) {
-            currentLine.append(if (currentLine.isEmpty()) word else " $word")
-        } else {
-            // Draw current line
-            canvas.drawText(currentLine.toString(), margin, yPos, paint)
-            yPos += paint.textSize * 1.5f
-            currentLine = StringBuilder(word)
-
-            // Check for page break
-            if (yPos > maxContentHeight) {
-                pdfDocument.finishPage(currentPage)
-                currentPage = startNewPage()
-                canvas = currentPage.canvas
-                yPos = margin + paint.textSize
-            }
-        }
-    }
-    
-    // Draw last line
-    if (currentLine.isNotEmpty()) {
-        if (yPos > maxContentHeight) {
-            pdfDocument.finishPage(currentPage)
-            currentPage = startNewPage()
-            canvas = currentPage.canvas
-            yPos = margin + paint.textSize
-        }
-        canvas.drawText(currentLine.toString(), margin, yPos, paint)
-    }
-
+    drawWrapped(entry.body)
     pdfDocument.finishPage(currentPage)
 
-    val fileName = "${entry.title?.replace(Regex("[^A-Za-z0-9]"), "_") ?: "DiaryEntry"}_${System.currentTimeMillis()}.pdf"
+    val fileName = "${entry.title?.take(80)?.replace(Regex("[^A-Za-z0-9]"), "_") ?: "DiaryEntry"}_${System.currentTimeMillis()}.pdf"
 
     try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -208,11 +194,15 @@ private suspend fun exportEntryAsPdf(context: Context, entry: DiaryEntry) = with
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw Exception("Failed to create MediaStore entry")
             
-            resolver.openOutputStream(uri)?.use { pdfDocument.writeTo(it) } ?: throw Exception("Failed to open output stream")
-            
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            try {
+                requireNotNull(resolver.openOutputStream(uri)).use { pdfDocument.writeTo(it) }
+                values.clear()
+                values.put(MediaStore.Downloads.IS_PENDING, 0)
+                check(resolver.update(uri, values, null, null) == 1)
+            } catch (failure: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw failure
+            }
         } else {
             val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             if (!downloadsDir.exists()) downloadsDir.mkdirs()

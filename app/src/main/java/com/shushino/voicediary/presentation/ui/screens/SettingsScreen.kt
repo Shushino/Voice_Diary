@@ -492,7 +492,7 @@ fun SettingsScreen(
                     pendingExport = Triple(audio, images, password)
                     exportLauncher.launch("voicediary_${System.currentTimeMillis()}.vdiary")
                 },
-                onImportBackup = { importLauncher.launch(arrayOf("application/octet-stream", "application/zip")) },
+                onImportBackup = { importLauncher.launch(arrayOf("*/*")) },
                 isPermissionGranted = permissionGranted,
                 onLaunchPermissionRequest = {
                     pendingReminderEnable = true

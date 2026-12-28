@@ -31,6 +31,7 @@ class LockManager @Inject constructor(
 
     private val PIN_KEY = stringPreferencesKey("app_pin")
     private val PIN_SALT_KEY = stringPreferencesKey("pin_salt")
+    var backgroundAt: Long? = null
     private val _isUnlocked = MutableStateFlow(false)
     val isUnlocked: StateFlow<Boolean> = _isUnlocked.asStateFlow()
 
@@ -80,6 +81,25 @@ class LockManager @Inject constructor(
         _isUnlocked.value = unlocked
     }
 
+    private var setupFailures = 0
+    private var setupUntil = 0L
+
+    fun setupWaitSeconds(): Long =
+        ((setupUntil - android.os.SystemClock.elapsedRealtime() + 999L) / 1000L).coerceAtLeast(0L)
+
+    fun recordSetupFailure() {
+        setupFailures++
+        if (setupFailures >= 5) {
+            val delay = (30_000L shl (setupFailures - 5).coerceAtMost(4)).coerceAtMost(300_000L)
+            setupUntil = android.os.SystemClock.elapsedRealtime() + delay
+        }
+    }
+
+    fun resetSetupAttempts() {
+        setupFailures = 0
+        setupUntil = 0
+    }
+
     private fun generateSalt(): String {
         val salt = ByteArray(16)
         SecureRandom().nextBytes(salt)
@@ -88,10 +108,15 @@ class LockManager @Inject constructor(
 
     private suspend fun hashPin(pin: String, salt: String): String = withContext(Dispatchers.Default) {
         val saltBytes = Base64.decode(salt, Base64.NO_WRAP)
-        val spec = PBEKeySpec(pin.toCharArray(), saltBytes, 100_000, 256)
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val hash = factory.generateSecret(spec).encoded
-        Base64.encodeToString(hash, Base64.NO_WRAP)
+        val chars = pin.toCharArray()
+        val spec = PBEKeySpec(chars, saltBytes, 100_000, 256)
+        chars.fill(0.toChar())
+        try {
+            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            Base64.encodeToString(factory.generateSecret(spec).encoded, Base64.NO_WRAP)
+        } finally {
+            spec.clearPassword()
+        }
     }
 
 }
